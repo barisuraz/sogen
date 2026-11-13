@@ -2672,7 +2672,10 @@ namespace sogen::kvm
 
             kvm_segment segment{};
             segment.base = 0;
-            segment.limit = 0xFFFFF;
+            // KVM takes the segment limit already scaled to bytes (the VMCS/VMCB limit field is byte
+            // granular), not the raw 20-bit descriptor field: with G=1 a flat 4 GB segment is 0xFFFFFFFF.
+            // 0xFFFFF would be a 1 MB limit, which compatibility mode (WOW64) enforces on DS/ES/SS.
+            segment.limit = 0xFFFFFFFF;
             segment.selector = selector;
             segment.type = is_code ? 0xB : 0x3;
             segment.present = 1;
