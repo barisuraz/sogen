@@ -65,6 +65,9 @@ namespace sogen::kvm
         constexpr int invalid_opcode_interrupt = 6;
         constexpr std::byte int3_opcode{0xCC};
         constexpr uint64_t syscall_instruction_size = 2;
+        constexpr uint64_t cr4_osxsave = 1ull << 18;
+        constexpr uint64_t xcr0_x87_sse = 0x3;
+        constexpr uint64_t xcr0_x87_sse_avx = 0x7;
 
         constexpr uintptr_t cache_line_size = 64;
         constexpr uint64_t guest_physical_page_base = 0x0000000100000000ull;
@@ -1460,6 +1463,27 @@ namespace sogen::kvm
                 cpuid->nent = cpuid_entries;
                 check_ioctl_result(::ioctl(this->kvm_fd_.get(), KVM_GET_SUPPORTED_CPUID, cpuid), "KVM_GET_SUPPORTED_CPUID");
                 check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_CPUID2, cpuid), "KVM_SET_CPUID2");
+
+                // The guest sees the host's XSAVE support through CPUID, and the emulated KUSER_SHARED_DATA reports
+                // XSAVE as enabled, so Windows uses XSAVE/XRSTOR (e.g. when restoring a context that carries extended
+                // state, as WOW64 does on its first switch into 32-bit code). Remember which XCR0 components KVM can
+                // expose so the vCPU can enable them.
+                bool has_xsave = false;
+                uint64_t supported_xcr0 = 0;
+                for (uint32_t i = 0; i < cpuid->nent; ++i)
+                {
+                    const auto& entry = cpuid->entries[i];
+                    if (entry.function == 1)
+                    {
+                        has_xsave = (entry.ecx & (1u << 26)) != 0;
+                    }
+                    else if (entry.function == 0xD && entry.index == 0)
+                    {
+                        supported_xcr0 = entry.eax | (static_cast<uint64_t>(entry.edx) << 32);
+                    }
+                }
+
+                this->guest_xcr0_ = has_xsave ? (supported_xcr0 & xcr0_x87_sse_avx) : 0;
             }
 
             void initialize_virtual_processor_state()
@@ -1473,9 +1497,22 @@ namespace sogen::kvm
                 sregs.gs = make_segment(0x2B, false, true);
                 sregs.cr0 = 0x80000033ull; // PE | MP | ET | NE | PG
                 sregs.cr4 = 0x620ull;      // PAE | OSFXSR | OSXMMEXCPT
+                if ((this->guest_xcr0_ & xcr0_x87_sse) == xcr0_x87_sse)
+                {
+                    sregs.cr4 |= cr4_osxsave; // XSAVE/XRSTOR/XGETBV raise #UD without it
+                }
                 sregs.cr3 = this->pml4_gpa_;
                 sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10); // SCE | LME | LMA
                 this->set_sregs(sregs);
+
+                if ((sregs.cr4 & cr4_osxsave) != 0)
+                {
+                    kvm_xcrs xcrs{};
+                    xcrs.nr_xcrs = 1;
+                    xcrs.xcrs[0].xcr = 0;
+                    xcrs.xcrs[0].value = this->guest_xcr0_;
+                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_XCRS, &xcrs), "KVM_SET_XCRS");
+                }
 
                 auto regs = this->get_regs();
                 regs.rflags = 0x2ull;
@@ -2636,6 +2673,7 @@ namespace sogen::kvm
             std::map<uint64_t, mapped_page*> gpa_pages_{};
             std::unordered_map<uint64_t, uint64_t*> page_table_views_{};
             uint64_t pml4_gpa_ = 0;
+            uint64_t guest_xcr0_ = 0;
             uint64_t next_guest_physical_page_ = guest_physical_page_base;
             uint64_t next_internal_gpa_ = internal_page_table_base;
             uint64_t next_internal_virtual_address_ = internal_virtual_memory_base;
