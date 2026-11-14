@@ -29,6 +29,9 @@ namespace sogen
         constexpr uint32_t k_incomplete_message = 0x80090318;
         constexpr uint32_t k_illegal_message = 0x80090326;
         constexpr uint32_t k_invalid_handle = 0x80090301;
+        // The SSPI packages this port serves, by package id (all of them Schannel's TLS client in sspi_tls_client).
+        constexpr std::array<std::u16string_view, 2> k_package_names = {u"Microsoft Unified Security Protocol Provider",
+                                                                         u"Default TLS SSP"};
 
         struct sspi_rpc_port : rpc_port
         {
@@ -238,9 +241,11 @@ namespace sogen
                 return request;
             }
 
+            // The client keeps the package index in the lower half of its handles (1 for "Default TLS SSP").
             static bool matches_marshaled_handle(const security_handle value, const security_handle expected)
             {
-                return value.upper == expected.upper && (value.lower == 0 || value.lower == expected.lower);
+                return value.upper == expected.upper &&
+                       (value.lower == 0 || value.lower == expected.lower || value.lower < k_package_names.size());
             }
 
             static bool finish_reply(utils::aligned_binary_writer& writer, const uint64_t start, const size_t expected_size)
@@ -272,7 +277,7 @@ namespace sogen
             static bool decode_context_request(windows_emulator& win_emu, const lpc_request_context& c, context_request& result)
             {
                 auto request = read_request(win_emu, c);
-                if (!request || request->size() < 0x60 || !has_port_context(*request))
+                if (!request || request->size() < 0x48 || !has_port_context(*request))
                 {
                     return false;
                 }
@@ -288,27 +293,39 @@ namespace sogen
                 uint64_t target_count{};
                 if (!read_value(bytes, 0x30, target_referent) || !read_value(bytes, 0x38, target_length) ||
                     !read_value(bytes, 0x3a, target_maximum_length) || !read_value(bytes, 0x40, target_buffer_referent) ||
-                    !read_value(bytes, 0x48, target_maximum_count) || !read_value(bytes, 0x50, target_offset) ||
-                    !read_value(bytes, 0x58, target_count) || target_referent == 0 || target_buffer_referent == 0 ||
-                    target_length % 2 != 0 || target_maximum_length % 2 != 0 || target_length > target_maximum_length ||
-                    target_offset != 0 || target_maximum_count != target_maximum_length / 2 || target_count != target_length / 2 ||
-                    target_count > (bytes.size() - 0x60) / sizeof(char16_t))
+                    target_referent == 0)
                 {
                     return false;
                 }
 
-                result.target.reserve(static_cast<size_t>(target_count));
-                for (size_t index = 0; index < target_count; ++index)
+                // A continuation call may pass no target name (WinHTTP's webio does: pszTargetName is NULL after the first
+                // call, as Schannel allows). sspicli then sends an empty string (length 0, null buffer, no characters) and
+                // the arguments follow it at 0x48 (dumped from 26100 sspicli, 64-bit caller).
+                size_t arguments = 0x48;
+                if (target_length != 0 || target_maximum_length != 0 || target_buffer_referent != 0)
                 {
-                    uint16_t character{};
-                    if (!read_value(bytes, 0x60 + index * sizeof(character), character) || character > 0x7f)
+                    if (!read_value(bytes, 0x48, target_maximum_count) || !read_value(bytes, 0x50, target_offset) ||
+                        !read_value(bytes, 0x58, target_count) || target_buffer_referent == 0 || target_length % 2 != 0 ||
+                        target_maximum_length % 2 != 0 || target_length > target_maximum_length || target_offset != 0 ||
+                        target_maximum_count != target_maximum_length / 2 || target_count != target_length / 2 || bytes.size() < 0x60 ||
+                        target_count > (bytes.size() - 0x60) / sizeof(char16_t))
                     {
                         return false;
                     }
-                    result.target.push_back(static_cast<char>(character));
-                }
 
-                const size_t arguments = align_up(0x60 + static_cast<size_t>(target_count) * sizeof(char16_t), 8);
+                    result.target.reserve(static_cast<size_t>(target_count));
+                    for (size_t index = 0; index < target_count; ++index)
+                    {
+                        uint16_t character{};
+                        if (!read_value(bytes, 0x60 + index * sizeof(character), character) || character > 0x7f)
+                        {
+                            return false;
+                        }
+                        result.target.push_back(static_cast<char>(character));
+                    }
+
+                    arguments = align_up(0x60 + static_cast<size_t>(target_count) * sizeof(char16_t), 8);
+                }
                 uint64_t input_ip_referent{};
                 uint64_t arg_9_referent{};
                 uint32_t arg_10_version{};
@@ -414,6 +431,20 @@ namespace sogen
                 return offset <= bytes.size() && bytes.size() - offset == 0x30;
             }
 
+            // ISC_REQ_* sets seen from real clients: 0xc11c (native SSPI, WinHTTP's webio), 0x9819c (Schannel's own),
+            // 0x11c then 0x411c (WinINet), 0x8011c (.NET Framework 4.x SslStream). Accepted: any combination of
+            // REPLAY_DETECT, SEQUENCE_DETECT, CONFIDENTIALITY, USE_SUPPLIED_CREDS, ALLOCATE_MEMORY, EXTENDED_ERROR, STREAM,
+            // INTEGRITY and MANUAL_CRED_VALIDATION that asks for confidentiality and for an LSA-allocated token (the only
+            // reply form this port writes): a client-side TLS context, the same handshake for each. Anything else
+            // (mutual auth, delegation, a caller-supplied output buffer, ...) is still refused.
+            static bool is_supported_request(const uint32_t attributes)
+            {
+                constexpr uint32_t confidentiality = 0x10;
+                constexpr uint32_t supported = 0x4 | 0x8 | 0x10 | 0x80 | 0x100 | 0x4000 | 0x8000 | 0x10000 | 0x80000;
+                constexpr uint32_t allocate_memory = 0x100;
+                return (attributes & confidentiality) != 0 && (attributes & allocate_memory) != 0 && (attributes & ~supported) == 0;
+            }
+
             static std::span<const uint8_t> buffer_payload(const context_request& request, const decoded_buffer& buffer)
             {
                 return {request.bytes.data() + buffer.payload_offset, buffer.size};
@@ -438,10 +469,12 @@ namespace sogen
                     return STATUS_INVALID_PARAMETER;
                 }
 
-                constexpr std::u16string_view package_name = u"Microsoft Unified Security Protocol Provider";
                 constexpr std::u16string_view package_comment = u"Schannel Security Package";
                 constexpr std::u16string_view module_name = u"C:\\Windows\\system32\\schannel.DLL";
-                if (this->package_strings_ == 0)
+                // Package 0 is Schannel's "Microsoft Unified Security Protocol Provider", package 1 its "Default TLS SSP"
+                // (WinINet asks for that one by name); both are served by the same handshake code. The strings go into a
+                // fresh block on every call: the client frees the block it was given.
+                const auto package_name = k_package_names[package_id == 1 ? 1 : 0];
                 {
                     this->package_strings_ = win_emu.memory.allocate_memory(0x1000, nt_memory_permission{memory_permission::read_write});
                     if (this->package_strings_ == 0)
@@ -470,8 +503,8 @@ namespace sogen
                 writer.write<uint64_t>(0);
                 writer.write<uint64_t>(package_id);
                 writer.write<uint64_t>(0);
-                writer.write<uint16_t>(0x58);
-                writer.write<uint16_t>(0x5a);
+                writer.write<uint16_t>(static_cast<uint16_t>(package_name.size() * sizeof(char16_t)));
+                writer.write<uint16_t>(static_cast<uint16_t>((package_name.size() + 1) * sizeof(char16_t)));
                 writer.align_to(8);
                 writer.write<uint64_t>(this->package_strings_);
                 writer.write<uint16_t>(0x32);
@@ -523,18 +556,23 @@ namespace sogen
                 uint64_t package_referent{};
                 uint64_t package_count{};
                 uint32_t credential_use{};
-                if (writer.pointer_size() != utils::aligned_binary_writer::pointer_size_64 || !request || request->size() < 0xc4 ||
+                if (writer.pointer_size() != utils::aligned_binary_writer::pointer_size_64 || !request || request->size() < 0x88 ||
                     !has_port_context(*request) || !read_value(*request, 0x40, package_length) ||
                     !read_value(*request, 0x42, package_maximum_length) || !read_value(*request, 0x48, package_referent) ||
-                    !read_value(*request, 0x60, package_count) || !read_value(*request, 0xc0, credential_use) || package_length != 0x58 ||
-                    package_maximum_length != 0x5a || package_referent == 0 || package_count != 44 || credential_use != 2 ||
-                    writer.offset() != 0x18)
+                    !read_value(*request, 0x60, package_count) || package_referent == 0 || writer.offset() != 0x18)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
 
-                constexpr std::u16string_view package_name = u"Microsoft Unified Security Protocol Provider";
-                if (std::memcmp(request->data() + 0x68, package_name.data(), package_name.size() * sizeof(char16_t)) != 0)
+                // The package name (either Schannel name, see handle_call_rpc) and after it, 8-aligned, the credential use.
+                const auto known = std::ranges::find_if(k_package_names, [&](const std::u16string_view name) {
+                    return package_count == name.size() && package_length == name.size() * sizeof(char16_t) &&
+                           package_maximum_length == (name.size() + 1) * sizeof(char16_t) &&
+                           request->size() >= 0x68 + name.size() * sizeof(char16_t) &&
+                           std::memcmp(request->data() + 0x68, name.data(), name.size() * sizeof(char16_t)) == 0;
+                });
+                if (known == k_package_names.end() ||
+                    !read_value(*request, align_up(0x68 + known->size() * sizeof(char16_t), 8), credential_use) || credential_use != 2)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
@@ -659,8 +697,9 @@ namespace sogen
                 context_request request{};
                 const bool decoded = decode_context_request(win_emu, c, request);
                 if (writer.pointer_size() != utils::aligned_binary_writer::pointer_size_64 || writer.offset() != 0x18 || !decoded ||
-                    !matches_marshaled_handle(request.credential, this->credential_.handle) || request.target.empty() ||
-                    (request.requested_attributes != 0x0000c11c && request.requested_attributes != 0x0009819c) ||
+                    !matches_marshaled_handle(request.credential, this->credential_.handle) ||
+                    (request.target.empty() && request.context == security_handle{}) ||
+                    !is_supported_request(request.requested_attributes) ||
                     (request.representation != 0x10 && request.representation != 0))
                 {
                     return STATUS_INVALID_PARAMETER;
@@ -699,7 +738,7 @@ namespace sogen
                         return STATUS_INVALID_PARAMETER;
                     }
                     context = &entry->second;
-                    if (context->finalized || request.target != context->target ||
+                    if (context->finalized || (!request.target.empty() && request.target != context->target) ||
                         !matches_marshaled_handle(request.context, context->handle) || request.buffers.size() != 2 ||
                         request.buffers[0].type != 2 || request.buffers[0].referent == 0 || request.buffers[1].size != 0 ||
                         request.buffers[1].type != 0 || request.buffers[1].referent != 0)
@@ -834,7 +873,7 @@ namespace sogen
                 }
 
                 writer.write<int32_t>(0);
-                writer.write<int32_t>(1);
+                writer.write<int32_t>(static_cast<int32_t>(k_package_names.size())); // packages the client may bind
                 writer.write<uint32_t>(0);
                 writer.write(k_sspi_context_uuid.data(), k_sspi_context_uuid.size(), 1);
                 writer.align_to(sizeof(uint32_t));
