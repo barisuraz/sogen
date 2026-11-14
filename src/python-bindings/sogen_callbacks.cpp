@@ -75,6 +75,7 @@ namespace sogen::py
             callback_slot{.name = "stdout", .member = &callback_registry::stdout_cb},
             callback_slot{.name = "syscall", .member = &callback_registry::syscall_cb},
             callback_slot{.name = "syscall_info", .member = &callback_registry::syscall_info_cb},
+            callback_slot{.name = "first_execution", .member = &callback_registry::first_execution_cb},
             callback_slot{.name = "generic_access", .member = &callback_registry::generic_access_cb},
             callback_slot{.name = "generic_activity", .member = &callback_registry::generic_activity_cb},
             callback_slot{.name = "suspicious_activity", .member = &callback_registry::suspicious_activity_cb},
@@ -153,6 +154,16 @@ namespace sogen::py
         };
         this->emu->callbacks.on_exception = [this] { invoke_callback(this->exception_cb); };
         this->emu->callbacks.on_instruction = [this](const uint64_t address) { invoke_callback(this->instruction_cb, address); };
+        this->emu->callbacks.on_first_execution = [this](const uint64_t page, const uint64_t address, const bool written,
+                                                         const std::string_view origin_module, const uint64_t origin_address) {
+            invoke_callback(this->first_execution_cb, first_execution_info{
+                                                          .page = page,
+                                                          .address = address,
+                                                          .written = written,
+                                                          .origin_module = std::string(origin_module),
+                                                          .origin_address = origin_address,
+                                                      });
+        };
         this->emu->callbacks.on_memory_protect = [this](uint64_t address, uint64_t length, memory_permission permission) {
             invoke_callback(this->memory_protect_cb, address, length, permission);
         };
@@ -209,6 +220,16 @@ namespace sogen::py
         }
 
         this->*member = std::move(callable);
+
+        // Execution traps cost a VM exit per executed page, so they are only armed while someone listens.
+        if (member == &callback_registry::first_execution_cb)
+        {
+            const bool enable = this->first_execution_cb.is_valid() && !this->first_execution_cb.is_none();
+            if (!this->emu->enable_first_execution_traps(enable) && enable)
+            {
+                throw std::runtime_error("on_first_execution needs a backend with execution traps (kvm)");
+            }
+        }
     }
 
     void callback_registry::clear(const std::string_view name)

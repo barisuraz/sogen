@@ -1319,6 +1319,143 @@ namespace sogen
         return !this->uses_instruction_precision();
     }
 
+    namespace
+    {
+        bool is_system_caller_module(std::string_view name)
+        {
+            static constexpr std::array<std::string_view, 8> system_modules{
+                "ntdll.dll", "kernelbase.dll", "kernel32.dll", "wow64.dll", "wow64cpu.dll", "wow64win.dll", "wow64base.dll", "wow64con.dll",
+            };
+
+            return std::ranges::any_of(system_modules, [&](const std::string_view m) {
+                return m.size() == name.size() && std::equal(m.begin(), m.end(), name.begin(), [](const char a, const char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                       });
+            });
+        }
+
+        // True if the bytes before address end in a call instruction, i.e. address is a plausible return address.
+        bool follows_call(guest_cpu& cpu, const uint64_t address)
+        {
+            std::array<uint8_t, 7> bytes{};
+            if (address < bytes.size() || !cpu.try_read_memory(address - bytes.size(), bytes.data(), bytes.size()))
+            {
+                return false;
+            }
+
+            const auto at = [&](const size_t back) { return bytes[bytes.size() - back]; };
+            if (at(5) == 0xE8)
+            {
+                return true; // call rel32
+            }
+
+            // call r/m (FF /2): 2 (register / [reg]), 3 (disp8 or SIB), 6 (disp32 / RIP-relative), 7 (SIB + disp32) bytes
+            for (const size_t length : {2u, 3u, 4u, 6u, 7u})
+            {
+                if (at(length) == 0xFF && ((at(length - 1) >> 3) & 7) == 2)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    // Walks the stack of the current thread for the first return address (preceded by a call) inside a module that is
+    // not one of the system DLLs a VirtualAlloc / VirtualProtect passes through; for WOW64 the 32-bit stack is scanned
+    // if the 64-bit one has none.
+    windows_emulator::execution_trap_origin windows_emulator::find_execution_trap_origin()
+    {
+        constexpr size_t slots = 512;
+        auto& cpu = this->active_cpu();
+
+        const auto scan = [&](const uint64_t stack, const size_t width) -> std::optional<execution_trap_origin> {
+            for (size_t i = 0; i < slots; ++i)
+            {
+                uint64_t value{};
+                if (!cpu.try_read_memory(stack + i * width, &value, width))
+                {
+                    break;
+                }
+
+                const auto* mod = this->mod_manager.find_by_address(value);
+                if (!mod || is_system_caller_module(mod->name) || !follows_call(cpu, value))
+                {
+                    continue;
+                }
+
+                return execution_trap_origin{.module = mod->name, .address = value};
+            }
+
+            return std::nullopt;
+        };
+
+        if (auto origin = scan(cpu.read_stack_pointer(), sizeof(uint64_t)))
+        {
+            return std::move(*origin);
+        }
+
+        auto& thread = this->current_thread();
+        if (this->process.is_wow64_process && thread.wow64_cpu_reserved)
+        {
+            if (auto origin = scan(thread.wow64_cpu_reserved->read().Context.Esp, sizeof(uint32_t)))
+            {
+                return std::move(*origin);
+            }
+        }
+
+        return {};
+    }
+
+    bool windows_emulator::enable_first_execution_traps(const bool enable)
+    {
+        if (!this->memory.supports_execution_traps())
+        {
+            return false;
+        }
+
+        if (!enable)
+        {
+            this->memory.set_execution_trap_armed_callback({});
+            return true;
+        }
+
+        this->memory.set_execution_trap_callback([this](const uint64_t page, const uint64_t address, const bool written) {
+            std::string_view module{};
+            uint64_t origin_address{};
+            if (const auto it = this->execution_trap_origin_by_page_.find(page); it != this->execution_trap_origin_by_page_.end())
+            {
+                const auto& origin = this->execution_trap_origins_.at(it->second);
+                module = origin.module;
+                origin_address = origin.address;
+            }
+
+            this->callbacks.on_first_execution(page, address, written, module, origin_address);
+        });
+
+        this->memory.set_execution_trap_armed_callback([this](const uint64_t address, const size_t size) {
+            // Memory can be made executable before a thread runs (process and WOW64 setup); it has no caller then.
+            execution_trap_origin origin{};
+            try
+            {
+                origin = this->find_execution_trap_origin();
+            }
+            catch (const std::exception&)
+            {
+            }
+
+            this->execution_trap_origins_.push_back(std::move(origin));
+            const auto index = this->execution_trap_origins_.size() - 1;
+            for (auto page = address & ~uint64_t{0xFFF}; page < address + size; page += 0x1000)
+            {
+                this->execution_trap_origin_by_page_[page] = index;
+            }
+        });
+
+        return true;
+    }
+
     void windows_emulator::track_section_first_execution(const uint64_t address)
     {
         auto* mod = this->mod_manager.find_by_address(address);

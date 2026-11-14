@@ -59,6 +59,11 @@ namespace sogen
         utils::callback_list<void(std::string_view message)> on_debug_string{};
         utils::callback_list<void(const mapped_module& mod, const mapped_section& section, uint64_t address)> on_section_first_execution{};
         opt_func<void(uint64_t address)> on_instruction{};
+        // First instruction fetched from a page of non-image memory after the guest made it executable (backends with
+        // execution traps, see enable_first_execution_traps). origin_* name the first non-system caller found on the
+        // stack of the allocation / protection that armed the page (empty / 0 if none was found).
+        opt_func<void(uint64_t page, uint64_t address, bool written, std::string_view origin_module, uint64_t origin_address)>
+            on_first_execution{};
         opt_func<void(io_device& device, std::u16string_view device_name, ULONG code)> on_ioctrl{};
         opt_func<void(uint32_t fail_code)> on_fast_fail{};
         opt_func<void(uint32_t syscall_id, std::string_view syscall_name)> on_degraded_syscall{};
@@ -642,6 +647,10 @@ namespace sogen
             return this->instruction_precision_;
         }
 
+        // Turns first-execution traps on or off (callbacks.on_first_execution receives them). Returns false if the
+        // backend has no execution traps. Only memory made executable after enabling is armed.
+        bool enable_first_execution_traps(bool enable);
+
         bool uses_relative_time() const
         {
             return this->use_relative_time_;
@@ -889,6 +898,16 @@ namespace sogen
         std::string last_stop_detail_{};
 
         std::map<uint64_t, std::vector<emulator_hook*>> section_first_execution_hooks_{};
+
+        struct execution_trap_origin
+        {
+            std::string module{};
+            uint64_t address{};
+        };
+
+        std::vector<execution_trap_origin> execution_trap_origins_{};
+        std::unordered_map<uint64_t, size_t> execution_trap_origin_by_page_{};
+        execution_trap_origin find_execution_trap_origin();
 
         void setup_hooks();
         void setup_x64_hooks(x86_64_emulator& emu);

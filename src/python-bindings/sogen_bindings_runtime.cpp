@@ -122,12 +122,20 @@ namespace sogen::py
             .def_ro("wow64_return_address", &syscall_info::wow64_return_address)
             .def_ro("args32", &syscall_info::args32);
 
+        nb::class_<first_execution_info>(m, "FirstExecution")
+            .def_ro("page", &first_execution_info::page)
+            .def_ro("address", &first_execution_info::address)
+            .def_ro("written", &first_execution_info::written)
+            .def_ro("origin_module", &first_execution_info::origin_module)
+            .def_ro("origin_address", &first_execution_info::origin_address);
+
         auto callbacks_class = nb::class_<callback_registry>(m, "Callbacks");
         bind_callback_property<&callback_registry::module_load_cb>(callbacks_class, "on_module_load", "module_load");
         bind_callback_property<&callback_registry::module_unload_cb>(callbacks_class, "on_module_unload", "module_unload");
         bind_callback_property<&callback_registry::stdout_cb>(callbacks_class, "on_stdout", "stdout");
         bind_callback_property<&callback_registry::syscall_cb>(callbacks_class, "on_syscall", "syscall");
         bind_callback_property<&callback_registry::syscall_info_cb>(callbacks_class, "on_syscall_info", "syscall_info");
+        bind_callback_property<&callback_registry::first_execution_cb>(callbacks_class, "on_first_execution", "first_execution");
         bind_callback_property<&callback_registry::generic_access_cb>(callbacks_class, "on_generic_access", "generic_access");
         bind_callback_property<&callback_registry::generic_activity_cb>(callbacks_class, "on_generic_activity", "generic_activity");
         bind_callback_property<&callback_registry::suspicious_activity_cb>(callbacks_class, "on_suspicious_activity",

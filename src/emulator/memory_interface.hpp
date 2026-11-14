@@ -126,6 +126,27 @@ namespace sogen
         {
         }
 
+        // First-execution traps, for backends that run guest code natively and cannot hook every instruction (KVM): once
+        // armed, the first instruction fetched from a page of [address, address + size) stops the guest before it executes,
+        // the callback gets the page, the fetch address and whether the guest wrote the page since it was mapped, and
+        // the trap is removed. Data accesses and the guest-visible protection are unchanged. Returns false if the
+        // backend cannot (the default), in which case nothing is armed.
+        using execution_trap_callback = std::function<void(uint64_t page, uint64_t address, bool written)>;
+
+        virtual bool supports_execution_traps() const
+        {
+            return false;
+        }
+
+        virtual void set_execution_trap_callback(execution_trap_callback /*callback*/)
+        {
+        }
+
+        virtual bool arm_execution_trap(uint64_t /*address*/, size_t /*size*/)
+        {
+            return false;
+        }
+
         // For tracked memory whose CPU cache lines may be stale, e.g. after a non-coherent device wrote it: the next access
         // to each part of [address, address + size) first cleans and invalidates its cache lines.
         virtual void invalidate_cache_on_access(uint64_t /*address*/, size_t /*size*/)

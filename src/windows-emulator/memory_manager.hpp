@@ -233,6 +233,13 @@ namespace sogen
         memory_stats compute_memory_stats() const;
 
         void set_dep_enabled(bool enabled);
+
+        bool supports_execution_traps() const override;
+        void set_execution_trap_callback(execution_trap_callback callback) override;
+        bool arm_execution_trap(uint64_t address, size_t size) override;
+        // Enables first-execution traps on non-image memory the guest makes executable; called with the range after
+        // each arming (the caller records who asked). An empty function disables arming.
+        void set_execution_trap_armed_callback(std::function<void(uint64_t address, size_t size)> callback);
         void set_execute_implies_read(bool enabled);
 
         bool is_dep_enabled() const
@@ -248,6 +255,7 @@ namespace sogen
         std::uint64_t default_allocation_address_{0x100000000ULL};
         bool dep_enabled_{true};
         bool execute_implies_read_{false};
+        std::function<void(uint64_t address, size_t size)> execution_trap_armed_{};
         std::vector<uint64_t> host_reserved_addresses_{};
 
         void map_mmio(uint64_t address, size_t size, mmio_read_callback read_cb, mmio_write_callback write_cb) final;
@@ -260,6 +268,8 @@ namespace sogen
         bool commit_memory(uint64_t address, size_t size, nt_memory_permission permissions, bool allow_image_section);
         memory_permission get_effective_permissions(nt_memory_permission permissions) const;
         void reapply_memory_protections();
+        void arm_execution_trap_on_transition(memory_region_kind kind, uint64_t address, size_t size, nt_memory_permission permissions,
+                                              std::optional<nt_memory_permission> old_permissions);
 
         // allocate_memory(address, ...) without the host-range rescan the public overload performs
         // first; reserve_host_memory_ranges calls this to avoid recursing back into itself.

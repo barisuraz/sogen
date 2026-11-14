@@ -90,6 +90,16 @@ namespace sogen::py
         std::vector<uint32_t> args32{};
     };
 
+    // First execution of a page of non-image memory the guest made executable (callbacks.on_first_execution; KVM).
+    struct first_execution_info
+    {
+        uint64_t page{};
+        uint64_t address{};
+        bool written{};
+        std::string origin_module{};
+        uint64_t origin_address{};
+    };
+
     struct api_hook_target
     {
         std::optional<std::string> module{};
@@ -198,6 +208,7 @@ namespace sogen::py
         nb::object stdout_cb = nb::none();
         nb::object syscall_cb = nb::none();
         nb::object syscall_info_cb = nb::none();
+        nb::object first_execution_cb = nb::none();
         nb::object generic_access_cb = nb::none();
         nb::object generic_activity_cb = nb::none();
         nb::object suspicious_activity_cb = nb::none();

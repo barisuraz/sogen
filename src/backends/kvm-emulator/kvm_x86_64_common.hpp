@@ -14,6 +14,8 @@ namespace sogen::kvm::detail
     constexpr uint64_t page_table_entry_present = 1ull << 0;
     constexpr uint64_t page_table_entry_writable = 1ull << 1;
     constexpr uint64_t page_table_entry_user = 1ull << 2;
+    constexpr uint64_t page_table_entry_dirty = 1ull << 6;
+    constexpr uint64_t page_table_entry_no_execute = 1ull << 63;
     constexpr uint64_t page_table_entry_address_mask = 0x000FFFFFFFFFF000ull;
     constexpr uint64_t internal_page_table_base = 0x0000007000000000ull;
 
@@ -34,6 +36,8 @@ namespace sogen::kvm::detail
         bool user_accessible = true;
         std::optional<uint64_t> physical_page{};
         std::shared_ptr<uint8_t> owned_page{};
+        // Armed first-execution trap: the page's PTE carries NX until the guest first fetches from it.
+        bool execution_trap = false;
     };
 
     struct gp_register_access
@@ -218,6 +222,32 @@ namespace sogen::kvm::detail
             entry |= page_table_entry_user;
         }
         pt_entries[pt_index] = entry;
+    }
+
+    // Returns the page-table entry that maps guest_address, or nullptr if a level is not present.
+    template <typename PageTableViews>
+    inline uint64_t* find_page_table_entry(PageTableViews& page_table_views, const uint64_t pml4_gpa, const uint64_t guest_address)
+    {
+        auto table_gpa = pml4_gpa;
+        for (const auto shift : {39u, 30u, 21u})
+        {
+            const auto view = page_table_views.find(table_gpa);
+            if (view == page_table_views.end())
+            {
+                return nullptr;
+            }
+
+            const auto entry = view->second[(guest_address >> shift) & 0x1FF];
+            if ((entry & page_table_entry_present) == 0)
+            {
+                return nullptr;
+            }
+
+            table_gpa = entry & page_table_entry_address_mask;
+        }
+
+        const auto view = page_table_views.find(table_gpa);
+        return view == page_table_views.end() ? nullptr : &view->second[(guest_address >> 12) & 0x1FF];
     }
 
     template <typename PageMap>

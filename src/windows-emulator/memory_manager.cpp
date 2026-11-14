@@ -295,6 +295,8 @@ namespace sogen
                 }
 
                 this->apply_memory_protection(sub_region.first, sub_region.second.length, effective_permission);
+                this->arm_execution_trap_on_transition(entry->second.kind, sub_region.first, sub_region.second.length, permissions,
+                                                       sub_region.second.permissions);
                 sub_region.second.permissions = permissions;
             }
         }
@@ -787,6 +789,7 @@ namespace sogen
                 .length = size,
                 .permissions = permissions,
             };
+            this->arm_execution_trap_on_transition(kind, address, size, permissions, std::nullopt);
         }
 
         this->update_layout_version();
@@ -867,10 +870,14 @@ namespace sogen
                         .length = static_cast<size_t>(map_length),
                         .permissions = permissions,
                     };
+                    this->arm_execution_trap_on_transition(entry->second.kind, map_start, static_cast<size_t>(map_length), permissions,
+                                                           std::nullopt);
                 }
 
                 // Update protection for existing committed region when re-committing
                 this->apply_memory_protection(sub_region.first, sub_region.second.length, effective_permission);
+                this->arm_execution_trap_on_transition(entry->second.kind, sub_region.first, sub_region.second.length, permissions,
+                                                       sub_region.second.permissions);
                 sub_region.second.permissions = permissions;
 
                 last_region_start = sub_region.first;
@@ -888,6 +895,8 @@ namespace sogen
                 .length = static_cast<size_t>(map_length),
                 .permissions = permissions,
             };
+            this->arm_execution_trap_on_transition(entry->second.kind, map_start, static_cast<size_t>(map_length), permissions,
+                                                   std::nullopt);
         }
 
         merge_regions(committed_regions);
@@ -1699,6 +1708,59 @@ namespace sogen
     void memory_manager::apply_memory_protection(const uint64_t address, const size_t size, const memory_permission permissions)
     {
         this->memory_->apply_memory_protection(address, size, permissions);
+    }
+
+    bool memory_manager::supports_execution_traps() const
+    {
+        return this->memory_->supports_execution_traps();
+    }
+
+    void memory_manager::set_execution_trap_callback(execution_trap_callback callback)
+    {
+        this->memory_->set_execution_trap_callback(std::move(callback));
+    }
+
+    bool memory_manager::arm_execution_trap(const uint64_t address, const size_t size)
+    {
+        return this->memory_->arm_execution_trap(address, size);
+    }
+
+    void memory_manager::set_execution_trap_armed_callback(std::function<void(uint64_t address, size_t size)> callback)
+    {
+        this->execution_trap_armed_ = std::move(callback);
+    }
+
+    // Arms a first-execution trap where the guest makes non-image memory executable: a new commit with an executable
+    // protection, or a protection change from non-executable to executable. The guest's requested protection decides
+    // (not the effective one, which DEP-off makes executable everywhere).
+    void memory_manager::arm_execution_trap_on_transition(const memory_region_kind kind, const uint64_t address, const size_t size,
+                                                          const nt_memory_permission permissions,
+                                                          const std::optional<nt_memory_permission> old_permissions)
+    {
+        if (!this->execution_trap_armed_ || size == 0)
+        {
+            return;
+        }
+
+        if (kind != memory_region_kind::private_allocation && kind != memory_region_kind::placeholder_backed_allocation &&
+            kind != memory_region_kind::pagefile_section_view && kind != memory_region_kind::file_section_view)
+        {
+            return;
+        }
+
+        const auto is_executable = [](const nt_memory_permission p) {
+            return !p.is_guarded() && (p.common & memory_permission::exec) != memory_permission::none;
+        };
+
+        if (!is_executable(permissions) || (old_permissions && is_executable(*old_permissions)))
+        {
+            return;
+        }
+
+        if (this->memory_->arm_execution_trap(address, size))
+        {
+            this->execution_trap_armed_(address, size);
+        }
     }
 
 } // namespace sogen

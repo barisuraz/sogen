@@ -179,6 +179,12 @@ namespace sogen::kvm
         constexpr uint64_t rflags_resume = 1ull << 16;
         constexpr uint32_t debug_exception_vector = 1;
 
+        constexpr uint32_t page_fault_vector = 14;
+        constexpr uint64_t page_fault_present = 1ull << 0;
+        constexpr uint64_t page_fault_instruction_fetch = 1ull << 4;
+        constexpr uint64_t efer_nxe = 1ull << 11;
+        constexpr uint64_t cr4_pge = 1ull << 7;
+
         struct hardware_breakpoint
         {
             uint64_t address{};
@@ -510,6 +516,7 @@ namespace sogen::kvm
                     this->refresh_mmio_pages();
                     this->flush_dirty_mappings();
                     this->flush_register_cache();
+                    this->flush_guest_tlb_if_pending();
 
                     this->run_active_ = true;
                     const auto rc = ::ioctl(this->vcpu_fd_.get(), KVM_RUN, 0);
@@ -1165,6 +1172,51 @@ namespace sogen::kvm
                 this->restore_registers(buffer.read_vector<std::byte>());
             }
 
+            bool supports_execution_traps() const override
+            {
+                return true;
+            }
+
+            void set_execution_trap_callback(execution_trap_callback callback) override
+            {
+                this->execution_trap_callback_ = std::move(callback);
+            }
+
+            // Sets NX in the guest page tables of the mapped pages in the range (write permission and the memslots are
+            // untouched, so the guest writes at full speed). Adding a restriction to a PTE the TLB may already cache
+            // needs a guest TLB flush, which happens once before the next KVM_RUN.
+            bool arm_execution_trap(uint64_t address, size_t size) override
+            {
+                if (!this->execution_trap_callback_)
+                {
+                    return false;
+                }
+
+                bool armed = false;
+                const auto end = address + size;
+                for (auto page_address = detail::align_down_to_page(address); page_address < end; page_address += page_size)
+                {
+                    const auto it = this->mapped_pages_.find(page_address);
+                    if (it == this->mapped_pages_.end() || !it->second || it->second->host_page == nullptr || it->second->execution_trap)
+                    {
+                        continue;
+                    }
+
+                    if (this->set_page_no_execute(page_address, true))
+                    {
+                        it->second->execution_trap = true;
+                        armed = true;
+                    }
+                }
+
+                if (armed)
+                {
+                    this->guest_tlb_flush_pending_ = true;
+                }
+
+                return armed;
+            }
+
             void run_memory_execution_hooks(const uint64_t address)
             {
                 std::vector<memory_execution_hook_callback> callbacks{};
@@ -1183,6 +1235,76 @@ namespace sogen::kvm
             }
 
           private:
+            bool set_page_no_execute(const uint64_t page_address, const bool no_execute)
+            {
+                auto* entry = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_address);
+                if (entry == nullptr || (*entry & detail::page_table_entry_present) == 0)
+                {
+                    return false;
+                }
+
+                if (no_execute)
+                {
+                    *entry |= detail::page_table_entry_no_execute;
+                }
+                else
+                {
+                    *entry &= ~detail::page_table_entry_no_execute;
+                }
+
+                return true;
+            }
+
+            // KVM has no "flush the guest TLB" ioctl. Changing CR4 through KVM_SET_SREGS resets the vCPU's MMU context,
+            // and loading the new root flushes the TLB entries tagged for this guest (architecturally, toggling CR4.PGE
+            // flushes the whole TLB). Toggle it and restore it, so the guest-visible CR4 is unchanged.
+            void flush_guest_tlb_if_pending()
+            {
+                if (!this->guest_tlb_flush_pending_)
+                {
+                    return;
+                }
+
+                this->guest_tlb_flush_pending_ = false;
+                auto sregs = this->get_sregs();
+                sregs.cr4 ^= cr4_pge;
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_SREGS, &sregs), "KVM_SET_SREGS");
+                sregs.cr4 ^= cr4_pge;
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_SREGS, &sregs), "KVM_SET_SREGS");
+                ++this->guest_tlb_flushes_;
+            }
+
+            // A #PF with the instruction-fetch bit on an armed page: report it, clear NX and let the instruction run.
+            // Registers are already rewound to the faulting context.
+            bool handle_execution_trap(const uint64_t error_code)
+            {
+                if ((error_code & (page_fault_present | page_fault_instruction_fetch)) !=
+                    (page_fault_present | page_fault_instruction_fetch))
+                {
+                    return false;
+                }
+
+                const auto fault_address = this->get_sregs().cr2;
+                const auto page_address = detail::align_down_to_page(fault_address);
+                const auto it = this->mapped_pages_.find(page_address);
+                if (it == this->mapped_pages_.end() || !it->second || !it->second->execution_trap)
+                {
+                    return false;
+                }
+
+                auto* entry = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_address);
+                const bool written = entry != nullptr && (*entry & detail::page_table_entry_dirty) != 0;
+                this->set_page_no_execute(page_address, false);
+                it->second->execution_trap = false;
+
+                if (this->execution_trap_callback_)
+                {
+                    this->execution_trap_callback_(page_address, this->read_instruction_pointer(), written);
+                }
+
+                return true;
+            }
+
             void map_mmio(uint64_t address, size_t size, mmio_read_callback read_cb, mmio_write_callback write_cb) override
             {
                 if (!is_page_aligned(address) || !is_page_aligned(size))
@@ -1258,6 +1380,7 @@ namespace sogen::kvm
                         page->owned_page = backing;
                         page->host_page = backing_base + offset;
                         page->permissions = permissions;
+                        page->execution_trap = false;
                         this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
                     }
 
@@ -1282,6 +1405,7 @@ namespace sogen::kvm
                     }
 
                     page->permissions = permissions;
+                    page->execution_trap = false;
                     this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
                 }
 
@@ -1412,6 +1536,14 @@ namespace sogen::kvm
                     }
 
                     page.permissions = permissions;
+
+                    // A page that loses execute permission before its first execution is disarmed (relaxing a PTE
+                    // needs no TLB flush); the next transition to executable arms it again.
+                    if (page.execution_trap && (permissions & memory_permission::exec) == memory_permission::none)
+                    {
+                        this->set_page_no_execute(address + offset, false);
+                        page.execution_trap = false;
+                    }
                 }
 
                 if (memslot_change)
@@ -1532,7 +1664,8 @@ namespace sogen::kvm
                     sregs.cr4 |= cr4_osxsave; // XSAVE/XRSTOR/XGETBV raise #UD without it
                 }
                 sregs.cr3 = this->pml4_gpa_;
-                sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10); // SCE | LME | LMA
+                // SCE | LME | LMA, and NXE so the PTE no-execute bit is honoured (used only by first-execution traps).
+                sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10) | efer_nxe;
                 this->set_sregs(sregs);
 
                 if ((sregs.cr4 & cr4_osxsave) != 0)
@@ -2263,7 +2396,8 @@ namespace sogen::kvm
                 }
                 this->set_sregs(sregs);
 
-                if (!this->handle_exception(vector, error_code))
+                const bool trapped = vector == page_fault_vector && this->handle_execution_trap(error_code);
+                if (!trapped && !this->handle_exception(vector, error_code))
                 {
                     return false;
                 }
@@ -2848,6 +2982,9 @@ namespace sogen::kvm
             std::array<hardware_breakpoint, hardware_breakpoint_count> hardware_breakpoints_{};
             std::unordered_map<emulator_hook*, size_t> breakpoint_hooks_{};
             bool single_step_ = false;
+            execution_trap_callback execution_trap_callback_{};
+            bool guest_tlb_flush_pending_ = false;
+            uint64_t guest_tlb_flushes_ = 0;
         };
 
         kvm_segment make_segment(const uint16_t selector, const bool is_code, const bool is_user)
