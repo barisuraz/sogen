@@ -38,6 +38,7 @@ namespace sogen
     class posix_memory_manager;
     class memory_manager;
     class windows_emulator;
+    struct process_manager;
     enum class memory_region_kind : uint8_t;
     enum class stop_reason : uint8_t;
     struct linux_process_context;
@@ -114,7 +115,7 @@ namespace sogen::py
 
     std::unique_ptr<windows_emulator> create_empty_emulator(const nb::kwargs& kwargs);
     std::unique_ptr<windows_emulator> create_application_emulator(const nb::object& application, const nb::object& args,
-                                                                  const nb::kwargs& kwargs);
+                                                                  const nb::kwargs& kwargs, process_manager* processes = nullptr);
     std::unique_ptr<linux_emulator> create_empty_linux_emulator(const nb::kwargs& kwargs);
     std::unique_ptr<linux_emulator> create_linux_application_emulator(const nb::object& application, const nb::object& args,
                                                                       const nb::kwargs& kwargs);

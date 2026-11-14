@@ -2,6 +2,7 @@
 
 #include "sogen_bindings.hpp"
 #include "python_gc.hpp"
+#include "sogen_recording_processes.hpp"
 #include <utils/function.hpp>
 #include <functional>
 #include <optional>
@@ -290,13 +291,19 @@ namespace sogen::py
         callback_registry& callback_view() const;
     };
 
+    // Set by create_application(child_processes="record"); returns nullptr for the default "none".
+    std::unique_ptr<recording_process_manager> make_process_recorder(const nb::kwargs& kwargs);
+
     struct sogen_windows_emulator
     {
+        // Declared before emu: the emulator keeps a pointer to it, so it is destroyed after the emulator.
+        std::unique_ptr<recording_process_manager> process_recorder{};
         std::unique_ptr<windows_emulator> emu{};
         std::shared_ptr<callback_registry> callbacks{};
         std::shared_ptr<hook_registry> hooks{};
 
-        explicit sogen_windows_emulator(std::unique_ptr<windows_emulator> emulator);
+        explicit sogen_windows_emulator(std::unique_ptr<windows_emulator> emulator,
+                                        std::unique_ptr<recording_process_manager> recorder = {});
 
         ~sogen_windows_emulator();
 

@@ -258,7 +258,7 @@ namespace sogen
                                             const ACCESS_MASK /*thread_desired_access*/,
                                             const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> /*process_object_attributes*/,
                                             const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> /*thread_object_attributes*/,
-                                            const ULONG process_flags, const ULONG /*thread_flags*/,
+                                            const ULONG process_flags, const ULONG thread_flags,
                                             const emulator_object<RTL_USER_PROCESS_PARAMETERS64> process_parameters,
                                             const emulator_object<PS_CREATE_INFO<EmulatorTraits<Emu64>>> create_info,
                                             const emulator_object<PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>> attribute_list)
@@ -313,6 +313,12 @@ namespace sogen
             request.standard_input = parameters.StandardInput;
             request.standard_output = parameters.StandardOutput;
             request.standard_error = parameters.StandardError;
+            request.process_flags = process_flags;
+            request.thread_flags = thread_flags;
+            request.console_handle = parameters.ConsoleHandle;
+            request.console_flags = parameters.ConsoleFlags;
+            request.window_flags = parameters.WindowFlags;
+            request.show_window_flags = parameters.ShowWindowFlags;
             std::unordered_map<const io_device*, uint64_t> inherited_files;
             const auto inherit_pipe = [&](const handle h) -> NTSTATUS {
                 if (std::ranges::any_of(request.inherited_pipes, [&](const auto& entry) { return entry.guest_handle == h.bits; }))

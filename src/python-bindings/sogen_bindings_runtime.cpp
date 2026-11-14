@@ -222,6 +222,54 @@ namespace sogen::py
 
                              return result;
                          })
+            // child_processes="record": every process start the guest asked for, in order; None when not recording.
+            .def_prop_ro("started_processes",
+                         [](const sogen_windows_emulator& self) -> nb::object {
+                             if (!self.process_recorder)
+                             {
+                                 return nb::none();
+                             }
+
+                             nb::list result{};
+                             for (const auto& entry : self.process_recorder->entries())
+                             {
+                                 const auto& request = entry.request;
+                                 nb::dict item{};
+                                 item["application"] = request.application;
+                                 item["command_line"] = request.command_line;
+                                 item["argument0"] = request.argument0;
+                                 item["arguments"] = request.arguments;
+                                 item["working_directory"] = request.working_directory;
+                                 item["process_id"] = entry.process_id;
+                                 item["thread_id"] = entry.thread_id;
+                                 item["parent_process_id"] = request.parent_process_id;
+                                 item["debugged"] = request.debugged;
+                                 item["process_flags"] = request.process_flags;
+                                 item["thread_flags"] = request.thread_flags;
+                                 item["console_handle"] = request.console_handle;
+                                 item["console_flags"] = request.console_flags;
+                                 item["window_flags"] = request.window_flags;
+                                 item["show_window_flags"] = request.show_window_flags;
+                                 item["wall_time"] = entry.wall_time;
+                                 item["resumed"] = entry.resumed;
+                                 item["memory_allocations"] = entry.allocations;
+                                 item["memory_writes"] = entry.memory_writes;
+                                 item["memory_bytes_written"] = entry.bytes_written;
+                                 item["terminated_with"] =
+                                     entry.terminated_with ? nb::object(nb::int_(*entry.terminated_with)) : nb::none();
+                                 result.append(item);
+                             }
+
+                             return result;
+                         })
+            .def_prop_ro("refused_process_starts",
+                         [](const sogen_windows_emulator& self) -> nb::object {
+                             return self.process_recorder ? nb::object(nb::int_(self.process_recorder->refused())) : nb::none();
+                         })
+            .def_prop_ro("child_exit_code",
+                         [](const sogen_windows_emulator& self) -> nb::object {
+                             return self.process_recorder ? nb::object(nb::int_(self.process_recorder->exit_code())) : nb::none();
+                         })
             .def_prop_ro("emulation_root", [](const sogen_windows_emulator& self) { return self.native().emulation_root; })
             .def_prop_ro("process", &sogen_windows_emulator::process, nb::rv_policy::reference_internal)
             .def_prop_ro("memory", &sogen_windows_emulator::memory, nb::rv_policy::reference_internal)
@@ -270,11 +318,15 @@ namespace sogen::py
             return sogen_windows_emulator(create_empty_emulator(kwargs));
         });
         m.def("create_application", [](nb::object application, nb::kwargs kwargs) { // NOLINT(performance-unnecessary-value-param)
-            return sogen_windows_emulator(create_application_emulator(application, nb::none(), kwargs));
+            auto recorder = make_process_recorder(kwargs);
+            auto emulator = create_application_emulator(application, nb::none(), kwargs, recorder.get());
+            return sogen_windows_emulator(std::move(emulator), std::move(recorder));
         });
         m.def("create_application",
               [](nb::object application, nb::object application_args, nb::kwargs kwargs) { // NOLINT(performance-unnecessary-value-param)
-                  return sogen_windows_emulator(create_application_emulator(application, application_args, kwargs));
+                  auto recorder = make_process_recorder(kwargs);
+                  auto emulator = create_application_emulator(application, application_args, kwargs, recorder.get());
+                  return sogen_windows_emulator(std::move(emulator), std::move(recorder));
               });
     }
 

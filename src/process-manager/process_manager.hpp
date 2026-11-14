@@ -112,6 +112,14 @@ namespace sogen
         bool debugged{};
         uint32_t parent_process_id{};
         std::vector<uint8_t> registry_state{};
+        // How NtCreateUserProcess was asked to start the process (its flags and the console and window fields of the
+        // process parameters), for a manager that records starts. Not sent to a child.
+        uint32_t process_flags{};
+        uint32_t thread_flags{};
+        uint64_t console_handle{};
+        uint32_t console_flags{};
+        uint32_t window_flags{};
+        uint32_t show_window_flags{};
     };
 
     struct process_create_result

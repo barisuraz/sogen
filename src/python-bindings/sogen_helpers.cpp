@@ -388,9 +388,11 @@ namespace sogen::py
             std::unique_ptr<network::dns_lookup> fallback_;
         };
 
-        emulator_interfaces make_emulator_interfaces(const nb::kwargs& kwargs, const network::network_mode network_mode)
+        emulator_interfaces make_emulator_interfaces(const nb::kwargs& kwargs, const network::network_mode network_mode,
+                                                     process_manager* processes = nullptr)
         {
             emulator_interfaces interfaces{};
+            interfaces.processes = processes;
             if (kwargs.contains("dns_resolver"))
             {
                 nb::object resolver = kwargs["dns_resolver"];
@@ -404,6 +406,22 @@ namespace sogen::py
         }
     }
 
+    std::unique_ptr<recording_process_manager> make_process_recorder(const nb::kwargs& kwargs)
+    {
+        const auto mode = get_kwarg<std::string>(kwargs, "child_processes", "none");
+        if (mode == "none")
+        {
+            return {};
+        }
+
+        if (mode != "record")
+        {
+            throw std::invalid_argument(R"(child_processes must be "none" or "record", not ")" + mode + "\"");
+        }
+
+        return std::make_unique<recording_process_manager>(get_kwarg<uint32_t>(kwargs, "child_exit_code", 0));
+    }
+
     std::unique_ptr<windows_emulator> create_empty_emulator(const nb::kwargs& kwargs)
     {
         const auto settings = make_emulator_settings(kwargs);
@@ -412,12 +430,12 @@ namespace sogen::py
     }
 
     std::unique_ptr<windows_emulator> create_application_emulator(const nb::object& application, const nb::object& args,
-                                                                  const nb::kwargs& kwargs)
+                                                                  const nb::kwargs& kwargs, process_manager* processes)
     {
         auto app_settings = make_application_settings(application, args, kwargs);
         const auto settings = make_emulator_settings(kwargs);
         auto machine = create_machine(get_application_machine(settings, app_settings), kwargs);
         return std::make_unique<windows_emulator>(std::move(machine), std::move(app_settings), settings, emulator_callbacks{},
-                                                  make_emulator_interfaces(kwargs, settings.network));
+                                                  make_emulator_interfaces(kwargs, settings.network, processes));
     }
 }
