@@ -481,6 +481,12 @@ namespace sogen
             std::optional<afd_creation_data> creation_data{};
             std::optional<bool> require_poll_{};
             std::optional<io_device_context> delayed_ioctl_{};
+            // What a pending send or receive was given, copied when it pended: its AFD_*_INFO and the WSABUF array.
+            // AFD captures both when the request is made; an overlapped caller (WinHTTP's webio, any IOCP client) may
+            // reuse that memory as soon as the call returned STATUS_PENDING (mswsock builds the AFD_*_INFO on its own
+            // stack). The buffers the WSABUFs point to stay the caller's until the request completes.
+            std::vector<std::byte> delayed_input_{};
+            std::vector<std::byte> delayed_wsabufs_{};
             handle retained_completion_port_{};
             std::optional<std::chrono::steady_clock::time_point> timeout_{};
             std::optional<std::function<void(windows_emulator&, const io_device_context&)>> timeout_callback_{};
@@ -641,6 +647,7 @@ namespace sogen
                     return STATUS_INVALID_HANDLE;
                 }
 
+                this->capture_delayed_input(win_emu, c);
                 this->timeout_callback_ = timeout_callback;
                 this->timeout_ = timeout;
                 this->require_poll_ = require_poll;
@@ -658,6 +665,85 @@ namespace sogen
                 this->require_poll_ = {};
                 this->delayed_ioctl_ = {};
                 this->connect_data_sent_ = {};
+                this->delayed_input_ = {};
+                this->delayed_wsabufs_ = {};
+            }
+
+            // Copies the request structure and WSABUF array of a send or receive that is about to pend.
+            void capture_delayed_input(windows_emulator& win_emu, const io_device_context& c)
+            {
+                this->delayed_input_ = {};
+                this->delayed_wsabufs_ = {};
+
+                const auto request = _AFD_REQUEST(c.io_control_code);
+                size_t info_size = 0;
+                switch (request)
+                {
+                case AFD_RECEIVE:
+                    info_size = sizeof(AFD_RECV_INFO<Traits>);
+                    break;
+                case AFD_SEND:
+                    info_size = sizeof(AFD_SEND_INFO<Traits>);
+                    break;
+                case AFD_RECEIVE_DATAGRAM:
+                    info_size = sizeof(AFD_RECV_DATAGRAM_INFO<Traits>);
+                    break;
+                case AFD_SEND_DATAGRAM:
+                    info_size = sizeof(AFD_SEND_DATAGRAM_INFO<Traits>);
+                    break;
+                default:
+                    return;
+                }
+
+                if (!c.input_buffer || c.input_buffer_length < info_size)
+                {
+                    return;
+                }
+
+                auto& emu = win_emu.emu();
+                this->delayed_input_.resize(info_size);
+                emu.read_memory(c.input_buffer, this->delayed_input_.data(), info_size);
+
+                // Every one of these structures starts with BufferArray and BufferCount.
+                const auto info = emu.read_memory<AFD_RECV_INFO<Traits>>(c.input_buffer);
+                const bool datagram = request == AFD_RECEIVE_DATAGRAM || request == AFD_SEND_DATAGRAM;
+                const auto count = datagram ? std::min<ULONG>(info.BufferCount, 1) : std::min<ULONG>(info.BufferCount, max_stream_buffer_count);
+                if (info.BufferArray && count)
+                {
+                    this->delayed_wsabufs_.resize(static_cast<size_t>(count) * sizeof(EMU_WSABUF<Traits>));
+                    emu.read_memory(info.BufferArray, this->delayed_wsabufs_.data(), this->delayed_wsabufs_.size());
+                }
+            }
+
+            // The request structure: the copy taken when the request pended while it runs again, else guest memory.
+            template <typename T>
+            T read_request_info(const auto& emu, const io_device_context& c) const
+            {
+                if (this->executing_delayed_ioctl_ && this->delayed_input_.size() >= sizeof(T))
+                {
+                    T value{};
+                    std::memcpy(&value, this->delayed_input_.data(), sizeof(T));
+                    return value;
+                }
+
+                return emu.template read_memory<T>(c.input_buffer);
+            }
+
+            // WSABUF `index` of the request's array, from the copy while a pended request runs again.
+            EMU_WSABUF<Traits> read_request_wsabuf(const auto& emu, const uint64_t array, const size_t index) const
+            {
+                constexpr auto entry_size = sizeof(EMU_WSABUF<Traits>);
+                if (this->executing_delayed_ioctl_ && !this->delayed_wsabufs_.empty())
+                {
+                    EMU_WSABUF<Traits> value{};
+                    if ((index + 1) * entry_size <= this->delayed_wsabufs_.size())
+                    {
+                        std::memcpy(&value, this->delayed_wsabufs_.data() + (index * entry_size), entry_size);
+                    }
+                    return value;
+                }
+
+                return emu.template read_memory<EMU_WSABUF<Traits>>(array + (index * entry_size));
             }
 
             bool is_connecting() const
@@ -866,6 +952,8 @@ namespace sogen
                 buffer.read_optional(this->connect_data_sent_);
                 buffer.read(this->shared_context_);
                 buffer.read_vector(this->pending_polls_);
+                buffer.read(this->delayed_input_);
+                buffer.read(this->delayed_wsabufs_);
 
                 // A connected socket is bound in restore_after_state_restore: by its connect, or here as well when it
                 // stays unconnected.
@@ -895,6 +983,8 @@ namespace sogen
                 buffer.write_optional(this->connect_data_sent_);
                 buffer.write(this->shared_context_);
                 buffer.write_vector(this->pending_polls_);
+                buffer.write(this->delayed_input_);
+                buffer.write(this->delayed_wsabufs_);
             }
 
             // The host connection ends with the run that saved it. Its two ends and the bytes waiting unread are kept, so
@@ -1528,7 +1618,7 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                const auto receive_info = emu.read_memory<AFD_RECV_INFO<Traits>>(c.input_buffer);
+                const auto receive_info = this->read_request_info<AFD_RECV_INFO<Traits>>(emu, c);
 
                 if (!receive_info.BufferArray || receive_info.BufferCount == 0)
                 {
@@ -1546,7 +1636,7 @@ namespace sogen
                 size_t transfer_size = 0;
                 for (ULONG i = 0; i < receive_info.BufferCount; ++i)
                 {
-                    const auto wsabuf = emu.read_memory<EMU_WSABUF<Traits>>(receive_info.BufferArray + (i * sizeof(EMU_WSABUF<Traits>)));
+                    const auto wsabuf = this->read_request_wsabuf(emu, receive_info.BufferArray, i);
                     if (!wsabuf.buf && wsabuf.len != 0)
                     {
                         return STATUS_INVALID_PARAMETER;
@@ -1623,7 +1713,7 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                const auto send_info = emu.read_memory<AFD_SEND_INFO<Traits>>(c.input_buffer);
+                const auto send_info = this->read_request_info<AFD_SEND_INFO<Traits>>(emu, c);
 
                 if (!send_info.BufferArray || send_info.BufferCount == 0)
                 {
@@ -1640,7 +1730,7 @@ namespace sogen
 
                 for (ULONG i = 0; i < send_info.BufferCount && host_buffer.size() < max_stream_transfer_bytes; ++i)
                 {
-                    const auto wsabuf = emu.read_memory<EMU_WSABUF<Traits>>(send_info.BufferArray + (i * sizeof(EMU_WSABUF<Traits>)));
+                    const auto wsabuf = this->read_request_wsabuf(emu, send_info.BufferArray, i);
                     if (!wsabuf.buf && wsabuf.len != 0)
                     {
                         return STATUS_INVALID_PARAMETER;
@@ -1870,8 +1960,8 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                const auto receive_info = emu.read_memory<AFD_RECV_DATAGRAM_INFO<Traits>>(c.input_buffer);
-                const auto buffer = emu.read_memory<EMU_WSABUF<Traits>>(receive_info.BufferArray);
+                const auto receive_info = this->read_request_info<AFD_RECV_DATAGRAM_INFO<Traits>>(emu, c);
+                const auto buffer = this->read_request_wsabuf(emu, receive_info.BufferArray, 0);
 
                 if (!buffer.len || !buffer.buf)
                 {
@@ -1936,8 +2026,8 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                const auto send_info = emu.read_memory<AFD_SEND_DATAGRAM_INFO<Traits>>(c.input_buffer);
-                const auto buffer = emu.read_memory<EMU_WSABUF<Traits>>(send_info.BufferArray);
+                const auto send_info = this->read_request_info<AFD_SEND_DATAGRAM_INFO<Traits>>(emu, c);
+                const auto buffer = this->read_request_wsabuf(emu, send_info.BufferArray, 0);
 
                 // RemoteAddressLength is a signed LONG; a negative or oversized value would turn into a
                 // huge read below. A sockaddr is at most sizeof(win_sockaddr_in6).
