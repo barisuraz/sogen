@@ -241,7 +241,7 @@ namespace sogen
                 env_map[u"EMULATOR_ICICLE"] = u"1";
             }
 
-            const auto system_root = version.get_system_root().u16string();
+            const auto system_root = version.get_system_root_text();
 
             std::u16string system_drive = u"C:";
             if (system_root.size() >= 2 && system_root[1] == u':')

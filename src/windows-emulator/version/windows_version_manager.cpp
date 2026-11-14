@@ -21,7 +21,14 @@ namespace sogen
         {
             if (value->name == "SystemRoot" && value->is_string())
             {
-                info_.system_root = windows_path{value->as_string().value_or(u"")};
+                auto text = value->as_string().value_or(u"");
+                while (text.size() > 3 && (text.back() == u'\\' || text.back() == u'/'))
+                {
+                    text.pop_back();
+                }
+
+                info_.system_root = windows_path{text};
+                info_.system_root_text = text;
             }
             else if ((value->name == "CurrentBuildNumber" || value->name == "CurrentBuild") && value->is_string())
             {

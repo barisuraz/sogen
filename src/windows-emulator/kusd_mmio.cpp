@@ -111,8 +111,8 @@ namespace sogen
             kusd.ProcessorFeatures.arr[PF_SSSE3_INSTRUCTIONS_AVAILABLE] = 1;
             kusd.ProcessorFeatures.arr[PF_FASTFAIL_AVAILABLE] = 1;
 
-            const auto& system_root = version.get_system_root();
-            utils::string::copy(kusd.NtSystemRoot.arr, std::u16string_view{system_root.u16string()});
+            const auto system_root = version.get_system_root_text();
+            utils::string::copy(kusd.NtSystemRoot.arr, std::u16string_view{system_root});
 
             kusd.ImageNumberLow = IMAGE_FILE_MACHINE_AMD64;
             kusd.ImageNumberHigh = IMAGE_FILE_MACHINE_AMD64;

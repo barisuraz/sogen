@@ -14,6 +14,8 @@ namespace sogen
     struct windows_version_info
     {
         windows_path system_root{};
+        // SystemRoot as the registry spells it (C:\Windows); system_root holds the lower-case path used for lookups.
+        std::u16string system_root_text{};
         uint32_t major_version{0};
         uint32_t minor_version{0};
         uint32_t windows_build_number{0};
@@ -43,6 +45,13 @@ namespace sogen
         void set_system_root(const windows_path& value)
         {
             info_.system_root = value;
+            info_.system_root_text.clear();
+        }
+
+        // The system root for what the guest reads (KUSER_SHARED_DATA, environment): the registry's spelling when known.
+        std::u16string get_system_root_text() const
+        {
+            return info_.system_root_text.empty() ? info_.system_root.u16string() : info_.system_root_text;
         }
 
         uint32_t get_major_version() const
