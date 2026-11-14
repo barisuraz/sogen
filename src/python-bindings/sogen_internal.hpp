@@ -72,6 +72,24 @@ namespace sogen::py
         uint64_t return_value{0};
     };
 
+    // Arguments of a system call as the emulator sees it, passed to callbacks.on_syscall_info. Built only when that
+    // callback is set. args are the native x64 arguments (r10, rdx, r8, r9, then the stack above the shadow space).
+    // In a WOW64 process the call Sogen sees is the 64-bit one issued by wow64.dll / wow64cpu.dll after thunking;
+    // wow64_* then describe the 32-bit caller from the thread's saved x86 context (WOW64_CPURESERVED).
+    struct syscall_info
+    {
+        uint32_t number{};
+        std::string name{};
+        std::vector<uint64_t> args{};
+        uint64_t return_address{};
+        uint64_t stack_pointer{};
+        bool wow64{false};
+        uint32_t wow64_eip{};
+        uint32_t wow64_esp{};
+        uint32_t wow64_return_address{};
+        std::vector<uint32_t> args32{};
+    };
+
     struct api_hook_target
     {
         std::optional<std::string> module{};
@@ -178,6 +196,7 @@ namespace sogen::py
         nb::object module_unload_cb = nb::none();
         nb::object stdout_cb = nb::none();
         nb::object syscall_cb = nb::none();
+        nb::object syscall_info_cb = nb::none();
         nb::object generic_access_cb = nb::none();
         nb::object generic_activity_cb = nb::none();
         nb::object suspicious_activity_cb = nb::none();

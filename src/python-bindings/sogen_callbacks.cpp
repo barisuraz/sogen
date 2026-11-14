@@ -19,6 +19,47 @@ namespace sogen::py
             cb(std::forward<Args>(args)...);
         }
 
+        constexpr size_t syscall_info_argument_count = 8;
+
+        // Reads the arguments while the CPU still holds the syscall's register state (the callback runs before the
+        // handler). The 64-bit return address is at [rsp] because the ntdll stubs reach the syscall instruction without
+        // pushing anything. For WOW64, wow64cpu saves the x86 context with Eip = the return address into the syswow64
+        // ntdll stub (popped from the `call edx` to Wow64SystemServiceCall), so the 32-bit stack at the saved Esp holds
+        // the stub caller's return address followed by the 32-bit arguments (verified on NtAllocateVirtualMemory).
+        syscall_info build_syscall_info(windows_emulator& win_emu, const uint32_t syscall_id, const std::string_view syscall_name)
+        {
+            auto& cpu = win_emu.active_cpu();
+            syscall_info info{};
+            info.number = syscall_id;
+            info.name = std::string(syscall_name);
+            info.args.reserve(syscall_info_argument_count);
+            for (size_t i = 0; i < syscall_info_argument_count; ++i)
+            {
+                info.args.push_back(win_emu.abi().syscall_argument(cpu, i));
+            }
+
+            info.stack_pointer = cpu.read_stack_pointer();
+            (void)cpu.try_read_memory(info.stack_pointer, &info.return_address, sizeof(info.return_address));
+
+            auto& thread = win_emu.current_thread();
+            if (win_emu.process.is_wow64_process && thread.wow64_cpu_reserved)
+            {
+                info.wow64 = true;
+                const auto reserved = thread.wow64_cpu_reserved->read();
+                info.wow64_eip = reserved.Context.Eip;
+                info.wow64_esp = reserved.Context.Esp;
+
+                std::array<uint32_t, syscall_info_argument_count + 1> stack32{};
+                if (info.wow64_esp != 0 && cpu.try_read_memory(info.wow64_esp, stack32.data(), sizeof(stack32)))
+                {
+                    info.wow64_return_address = stack32[0];
+                    info.args32.assign(stack32.begin() + 1, stack32.end());
+                }
+            }
+
+            return info;
+        }
+
         // Maps user-facing slot name to the corresponding nb::object member
         // pointer. Single source of truth for both `set` and the property
         // bindings in sogen_bindings_runtime.cpp.
@@ -33,6 +74,7 @@ namespace sogen::py
             callback_slot{.name = "module_unload", .member = &callback_registry::module_unload_cb},
             callback_slot{.name = "stdout", .member = &callback_registry::stdout_cb},
             callback_slot{.name = "syscall", .member = &callback_registry::syscall_cb},
+            callback_slot{.name = "syscall_info", .member = &callback_registry::syscall_info_cb},
             callback_slot{.name = "generic_access", .member = &callback_registry::generic_access_cb},
             callback_slot{.name = "generic_activity", .member = &callback_registry::generic_activity_cb},
             callback_slot{.name = "suspicious_activity", .member = &callback_registry::suspicious_activity_cb},
@@ -73,14 +115,29 @@ namespace sogen::py
         this->emu->callbacks.on_module_unload.add([this](mapped_module& mod) { invoke_callback(this->module_unload_cb, mod); });
         this->emu->callbacks.on_stdout = [this](std::string_view data) { invoke_callback(this->stdout_cb, std::string(data)); };
         this->emu->callbacks.on_syscall = [this](const uint32_t syscall_id, const std::string_view syscall_name) {
-            if (this->syscall_cb.is_none())
+            if (this->syscall_cb.is_none() && this->syscall_info_cb.is_none())
             {
                 return instruction_hook_continuation::run_instruction;
             }
 
             nb::gil_scoped_acquire gil{};
-            const auto result = this->syscall_cb(syscall_id, std::string(syscall_name));
-            return coerce_instruction_continuation(result);
+            auto continuation = instruction_hook_continuation::run_instruction;
+            if (!this->syscall_cb.is_none())
+            {
+                continuation = coerce_instruction_continuation(this->syscall_cb(syscall_id, std::string(syscall_name)));
+            }
+
+            if (!this->syscall_info_cb.is_none())
+            {
+                const auto info = build_syscall_info(*this->emu, syscall_id, syscall_name);
+                const auto result = coerce_instruction_continuation(this->syscall_info_cb(info));
+                if (result == instruction_hook_continuation::skip_instruction)
+                {
+                    continuation = result;
+                }
+            }
+
+            return continuation;
         };
         this->emu->callbacks.on_generic_access = [this](std::string_view type, std::u16string_view name) {
             invoke_callback(this->generic_access_cb, std::string(type), u16_to_u8(name));

@@ -109,11 +109,24 @@ namespace sogen::py
                 return nb::int_(*self.exit_status);
             });
 
+        nb::class_<syscall_info>(m, "SyscallInfo")
+            .def_ro("number", &syscall_info::number)
+            .def_ro("name", &syscall_info::name)
+            .def_ro("args", &syscall_info::args)
+            .def_ro("return_address", &syscall_info::return_address)
+            .def_ro("stack_pointer", &syscall_info::stack_pointer)
+            .def_ro("wow64", &syscall_info::wow64)
+            .def_ro("wow64_eip", &syscall_info::wow64_eip)
+            .def_ro("wow64_esp", &syscall_info::wow64_esp)
+            .def_ro("wow64_return_address", &syscall_info::wow64_return_address)
+            .def_ro("args32", &syscall_info::args32);
+
         auto callbacks_class = nb::class_<callback_registry>(m, "Callbacks");
         bind_callback_property<&callback_registry::module_load_cb>(callbacks_class, "on_module_load", "module_load");
         bind_callback_property<&callback_registry::module_unload_cb>(callbacks_class, "on_module_unload", "module_unload");
         bind_callback_property<&callback_registry::stdout_cb>(callbacks_class, "on_stdout", "stdout");
         bind_callback_property<&callback_registry::syscall_cb>(callbacks_class, "on_syscall", "syscall");
+        bind_callback_property<&callback_registry::syscall_info_cb>(callbacks_class, "on_syscall_info", "syscall_info");
         bind_callback_property<&callback_registry::generic_access_cb>(callbacks_class, "on_generic_access", "generic_access");
         bind_callback_property<&callback_registry::generic_activity_cb>(callbacks_class, "on_generic_activity", "generic_activity");
         bind_callback_property<&callback_registry::suspicious_activity_cb>(callbacks_class, "on_suspicious_activity",
