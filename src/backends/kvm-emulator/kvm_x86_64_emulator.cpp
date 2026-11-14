@@ -438,9 +438,13 @@ namespace sogen::kvm
             uint64_t star{};
             uint64_t sfmask{};
             std::array<std::byte, exception_stack_snapshot_size> exception_stack{};
+            // An exception whose delivery a KVM_RUN exit interrupted (a stop signal, an EPT fault on the way) stays
+            // queued in KVM and is injected at the next entry, into whatever registers the vCPU holds then. It
+            // belongs to the thread it was raised in.
+            kvm_vcpu_events events{};
         };
 
-        // Snapshots written before the exception stack was part of them (serialized states) end here.
+        // Snapshots written before the exception stack and the event state were part of them (serialized states) end here.
         constexpr size_t register_snapshot_size_without_exception_stack = offsetof(register_snapshot, exception_stack);
 
         kvm_segment make_segment(uint16_t selector, bool is_code, bool is_user);
@@ -997,6 +1001,8 @@ namespace sogen::kvm
                                                 snapshot.exception_stack.size());
                 }
 
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_VCPU_EVENTS, &snapshot.events), "KVM_GET_VCPU_EVENTS");
+
                 std::vector<std::byte> bytes(sizeof(snapshot));
                 std::memcpy(bytes.data(), &snapshot, sizeof(snapshot));
                 return bytes;
@@ -1024,6 +1030,12 @@ namespace sogen::kvm
                 this->set_msr(MSR_STAR, snapshot.star);
                 this->set_msr(MSR_LSTAR, snapshot.lstar);
                 this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+
+                // An older snapshot carries no events: the thread had none pending, and the outgoing thread's must not
+                // be injected into it.
+                auto events = snapshot.events;
+                events.flags |= KVM_VCPUEVENT_VALID_NMI_PENDING;
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events), "KVM_SET_VCPU_EVENTS");
             }
 
             bool has_violation() const override
