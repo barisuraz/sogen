@@ -406,7 +406,7 @@ namespace sogen
 
             allocator.copy_string(u"");
 
-            const auto application_str = app_settings.application.u16string();
+            const auto application_str = app_settings.image_path();
 
             const auto& argument0 = app_settings.argument0.empty() ? application_str : app_settings.argument0;
             auto command_line = app_settings.command_line.value_or(std::u16string{});

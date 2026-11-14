@@ -82,6 +82,21 @@ namespace sogen
         utils::unordered_insensitive_u16string_map<std::u16string> environment{};
         uint32_t process_id{default_guest_process_id};
         uint32_t thread_id{8};
+        // The guest's spelling of `application` for the process parameters' ImagePathName (which the loader turns into
+        // the main module's name, GetModuleFileName and the like). `application` itself is case-folded. Used only when
+        // it names the same file; not serialized (the process parameters are written before any snapshot).
+        std::optional<std::u16string> image_path_name{};
+
+        // ImagePathName: image_path_name when it names `application`, else the case-folded application path.
+        std::u16string image_path() const
+        {
+            if (this->image_path_name && windows_path(*this->image_path_name) == this->application)
+            {
+                return *this->image_path_name;
+            }
+
+            return this->application.u16string();
+        }
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -326,6 +341,12 @@ namespace sogen
         const device_registry& device_factories() const
         {
             return this->device_registry_;
+        }
+
+        // The ImagePathName this emulator gives (or gave) its application (application_settings::image_path).
+        std::u16string application_image_path() const
+        {
+            return this->application_settings_.image_path();
         }
 
         guest_machine& emu()

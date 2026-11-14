@@ -294,6 +294,11 @@ namespace sogen::py
             {
                 settings.command_line = u8_to_u16(nb::cast<std::string>(kwargs["command_line"]));
             }
+            // The guest's spelling of the application path (C:\Users\...): the process sees it as its image path.
+            if (kwargs.contains("image_path_name") && !kwargs["image_path_name"].is_none())
+            {
+                settings.image_path_name = u8_to_u16(nb::cast<std::string>(kwargs["image_path_name"]));
+            }
             return settings;
         }
 
