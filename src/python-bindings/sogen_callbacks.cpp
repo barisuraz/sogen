@@ -75,6 +75,7 @@ namespace sogen::py
             callback_slot{.name = "stdout", .member = &callback_registry::stdout_cb},
             callback_slot{.name = "syscall", .member = &callback_registry::syscall_cb},
             callback_slot{.name = "syscall_info", .member = &callback_registry::syscall_info_cb},
+            callback_slot{.name = "syscall_result", .member = &callback_registry::syscall_result_cb},
             callback_slot{.name = "first_execution", .member = &callback_registry::first_execution_cb},
             callback_slot{.name = "generic_access", .member = &callback_registry::generic_access_cb},
             callback_slot{.name = "generic_activity", .member = &callback_registry::generic_activity_cb},
@@ -139,6 +140,18 @@ namespace sogen::py
             }
 
             return continuation;
+        };
+        this->emu->callbacks.on_syscall_completed = [this](const uint32_t syscall_id, const std::string_view syscall_name) {
+            if (this->syscall_result_cb.is_none() ||
+                (!this->syscall_result_names.empty() && !this->syscall_result_names.contains(std::string(syscall_name))))
+            {
+                return;
+            }
+
+            nb::gil_scoped_acquire gil{};
+            auto info = build_syscall_info(*this->emu, syscall_id, syscall_name);
+            info.status = this->emu->abi().return_value(this->emu->active_cpu());
+            this->syscall_result_cb(info);
         };
         this->emu->callbacks.on_generic_access = [this](std::string_view type, std::u16string_view name) {
             invoke_callback(this->generic_access_cb, std::string(type), u16_to_u8(name));

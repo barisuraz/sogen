@@ -191,6 +191,7 @@ namespace sogen
 
             win_emu.current_syscall_name = entry->second.name;
             const auto clear_syscall_name = utils::finally([&] { win_emu.current_syscall_name = {}; });
+            const auto* thread_before = &thread;
             if (use_fallback)
             {
                 answer_unimplemented_win32k_syscall(c, static_cast<uint32_t>(syscall_id), entry->second.name);
@@ -206,6 +207,10 @@ namespace sogen
             }
             else
             {
+                if (win_emu.callbacks.on_syscall_completed && vcpu.active_thread == thread_before)
+                {
+                    win_emu.callbacks.on_syscall_completed(static_cast<uint32_t>(syscall_id), entry->second.name);
+                }
                 dispatch_callback(win_emu, entry->second.name);
             }
         }

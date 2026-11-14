@@ -51,6 +51,9 @@ namespace sogen
         opt_func<void()> on_rdtsc{};
         opt_func<void()> on_rdtscp{};
         opt_func<continuation(uint32_t syscall_id, std::string_view syscall_name)> on_syscall{};
+        // After a syscall's handler, on the same thread, with the arguments still in place and the status in the return
+        // register. Not called when the handler retriggers the syscall or switched to another thread.
+        opt_func<void(uint32_t syscall_id, std::string_view syscall_name)> on_syscall_completed{};
         opt_func<void(std::string_view data)> on_stdout{};
         opt_func<void(std::string_view type, std::u16string_view name)> on_generic_access{};
         opt_func<void(std::string_view description)> on_generic_activity{};

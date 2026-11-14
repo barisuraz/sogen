@@ -6,6 +6,7 @@
 #include <utils/function.hpp>
 #include <functional>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 
 namespace sogen::py
@@ -89,6 +90,8 @@ namespace sogen::py
         uint32_t wow64_esp{};
         uint32_t wow64_return_address{};
         std::vector<uint32_t> args32{};
+        // on_syscall_result only: the NTSTATUS the handler returned (None in on_syscall_info).
+        std::optional<uint64_t> status{};
     };
 
     // First execution of a page of non-image memory the guest made executable (callbacks.on_first_execution; KVM).
@@ -231,6 +234,9 @@ namespace sogen::py
         nb::object stdout_cb = nb::none();
         nb::object syscall_cb = nb::none();
         nb::object syscall_info_cb = nb::none();
+        nb::object syscall_result_cb = nb::none();
+        // Names of the syscalls on_syscall_result is called for; empty: all of them.
+        std::unordered_set<std::string> syscall_result_names{};
         nb::object first_execution_cb = nb::none();
         nb::object generic_access_cb = nb::none();
         nb::object generic_activity_cb = nb::none();

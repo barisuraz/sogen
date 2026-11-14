@@ -121,7 +121,8 @@ namespace sogen::py
             .def_ro("wow64_eip", &syscall_info::wow64_eip)
             .def_ro("wow64_esp", &syscall_info::wow64_esp)
             .def_ro("wow64_return_address", &syscall_info::wow64_return_address)
-            .def_ro("args32", &syscall_info::args32);
+            .def_ro("args32", &syscall_info::args32)
+            .def_ro("status", &syscall_info::status);
 
         nb::class_<first_execution_info>(m, "FirstExecution")
             .def_ro("page", &first_execution_info::page)
@@ -151,6 +152,14 @@ namespace sogen::py
         bind_callback_property<&callback_registry::stdout_cb>(callbacks_class, "on_stdout", "stdout");
         bind_callback_property<&callback_registry::syscall_cb>(callbacks_class, "on_syscall", "syscall");
         bind_callback_property<&callback_registry::syscall_info_cb>(callbacks_class, "on_syscall_info", "syscall_info");
+        // on_syscall_result(info): after the handler, with info.status; syscall_result_names limits it to these names.
+        bind_callback_property<&callback_registry::syscall_result_cb>(callbacks_class, "on_syscall_result", "syscall_result");
+        callbacks_class.def_prop_rw(
+            "syscall_result_names",
+            [](const callback_registry& self) { return std::vector<std::string>(self.syscall_result_names.begin(), self.syscall_result_names.end()); },
+            [](callback_registry& self, const std::vector<std::string>& names) {
+                self.syscall_result_names = std::unordered_set<std::string>(names.begin(), names.end());
+            });
         bind_callback_property<&callback_registry::first_execution_cb>(callbacks_class, "on_first_execution", "first_execution");
         bind_callback_property<&callback_registry::generic_access_cb>(callbacks_class, "on_generic_access", "generic_access");
         bind_callback_property<&callback_registry::generic_activity_cb>(callbacks_class, "on_generic_activity", "generic_activity");
