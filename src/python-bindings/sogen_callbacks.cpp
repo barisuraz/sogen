@@ -188,6 +188,18 @@ namespace sogen::py
         };
         this->emu->callbacks.on_debug_string.add(
             [this](std::string_view message) { invoke_callback(this->debug_string_cb, std::string(message)); });
+        this->emu->callbacks.on_degraded_syscall = [this](const uint32_t syscall_id, const std::string_view syscall_name) {
+            for (auto& entry : this->degraded_syscalls)
+            {
+                if (entry.id == syscall_id)
+                {
+                    ++entry.count;
+                    return;
+                }
+            }
+
+            this->degraded_syscalls.push_back({.id = syscall_id, .name = std::string(syscall_name), .count = 1});
+        };
 
         if (this->emu->process.callbacks_)
         {

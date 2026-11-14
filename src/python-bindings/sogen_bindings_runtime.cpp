@@ -208,6 +208,20 @@ namespace sogen::py
                          [](const sogen_windows_emulator& self) { return static_cast<int>(self.native().last_stop_reason()); })
             .def_prop_ro("last_stop_detail", [](const sogen_windows_emulator& self) { return self.native().last_stop_detail(); })
             .def_prop_ro("backend_name", [](const sogen_windows_emulator& self) { return self.native().emu().get_name(); })
+            .def_prop_ro("degraded_syscalls",
+                         [](const sogen_windows_emulator& self) {
+                             nb::list result{};
+                             for (const auto& entry : self.callbacks->degraded_syscalls)
+                             {
+                                 nb::dict item{};
+                                 item["id"] = entry.id;
+                                 item["name"] = entry.name;
+                                 item["count"] = entry.count;
+                                 result.append(item);
+                             }
+
+                             return result;
+                         })
             .def_prop_ro("emulation_root", [](const sogen_windows_emulator& self) { return self.native().emulation_root; })
             .def_prop_ro("process", &sogen_windows_emulator::process, nb::rv_policy::reference_internal)
             .def_prop_ro("memory", &sogen_windows_emulator::memory, nb::rv_policy::reference_internal)

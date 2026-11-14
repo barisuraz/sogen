@@ -249,6 +249,17 @@ namespace sogen::py
         nb::object thread_set_name_cb = nb::none();
         nb::object thread_switch_cb = nb::none();
 
+        // Unimplemented win32k syscalls the emulator answered with 0 (setting stub_unimplemented_win32k_syscalls), in
+        // the order of their first call, with the number of calls. Read after the run as Emulator.degraded_syscalls.
+        struct degraded_syscall
+        {
+            uint32_t id{};
+            std::string name{};
+            uint64_t count{};
+        };
+
+        std::vector<degraded_syscall> degraded_syscalls{};
+
         explicit callback_registry(windows_emulator& emulator);
 
         // name accepts either "stdout" or "on_stdout"; passing nb::none()
