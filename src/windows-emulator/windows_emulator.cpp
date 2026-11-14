@@ -869,6 +869,7 @@ namespace sogen
           keep_guest_time_across_snapshots_(settings.keep_guest_time_across_snapshots),
           spoof_gpu_features_(settings.spoof_gpu_features),
           elevated_(settings.elevated),
+          stub_unimplemented_win32k_syscalls_(settings.stub_unimplemented_win32k_syscalls),
           max_display_mode_(settings.max_display_mode),
           vcpu_count_(static_cast<uint32_t>(this->emu_->vcpu_count()))
     {

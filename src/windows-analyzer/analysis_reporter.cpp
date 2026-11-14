@@ -308,6 +308,7 @@ namespace sogen
             EVENT_NAME(executable_read_event, "executable_read");
             EVENT_NAME(executable_write_event, "executable_write");
             EVENT_NAME(fast_fail_event, "fast_fail");
+            EVENT_NAME(degraded_syscall_event, "degraded_syscall");
 
 #undef EVENT_NAME
 
@@ -332,6 +333,27 @@ namespace sogen
                 });
             }
 
+            static void write_degraded_syscalls(json_object_builder& object, const std::vector<degraded_syscall_count>& syscalls)
+            {
+                if (syscalls.empty())
+                {
+                    return;
+                }
+
+                object.field("degraded", true);
+                object.array_field("degradedSyscalls", [&](const auto& emit) {
+                    for (const auto& syscall : syscalls)
+                    {
+                        emit([&](std::string& out) {
+                            json_object_builder entry{out};
+                            entry.field("id", syscall.syscall_id);
+                            entry.field("name", syscall.syscall_name);
+                            entry.field("count", syscall.count);
+                        });
+                    }
+                });
+            }
+
             static void write_fields(json_object_builder& object, const run_finished_event& event)
             {
                 object.field("success", event.success);
@@ -339,12 +361,14 @@ namespace sogen
                 {
                     object.field("exit", *event.exit_status);
                 }
+                write_degraded_syscalls(object, event.degraded_syscalls);
             }
 
             static void write_fields(json_object_builder& object, const run_failed_event& event)
             {
                 object.hex_field("rip", event.rip);
                 object.field("error", event.message);
+                write_degraded_syscalls(object, event.degraded_syscalls);
             }
 
             static void write_fields(json_object_builder& object, const instruction_summary_event& event)
@@ -558,6 +582,12 @@ namespace sogen
             static void write_fields(json_object_builder& object, const cpuid_event& event)
             {
                 object.field("leaf", event.leaf);
+            }
+
+            static void write_fields(json_object_builder& object, const degraded_syscall_event& event)
+            {
+                object.field("id", event.syscall_id);
+                object.field("name", event.syscall_name);
             }
 
             static void write_fields(json_object_builder& object, const syscall_event& event)

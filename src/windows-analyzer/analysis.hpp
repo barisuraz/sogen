@@ -2,6 +2,7 @@
 
 #include <type_traits>
 #include <utility>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -65,12 +66,14 @@ namespace sogen
         std::optional<uint64_t> auto_break_before_call{};
         std::optional<uint64_t> syscall_to_resume_after_break{};
 
+        mutable std::map<uint32_t, degraded_syscall_count> degraded_syscalls{};
         mutable std::pair<uint64_t, uint64_t> mapping_violation{0, 0};
         mutable uint64_t next_event_sequence{1};
 
         event_header make_event_header() const;
         execution_context make_execution_context() const;
         void emit_event(const analysis_event& event) const;
+        std::vector<degraded_syscall_count> degraded_syscall_counts() const;
 
         template <typename Event, typename Initializer>
         void emit_observation(Initializer&& initialize) const

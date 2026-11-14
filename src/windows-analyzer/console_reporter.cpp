@@ -121,9 +121,14 @@ namespace sogen
                                 this->log_.print(e.success ? color::green : color::red, "Emulation terminated with status: %X\n",
                                                  *e.exit_status);
                             }
+                            this->report_degraded_syscalls(e.degraded_syscalls);
                         },
                         [&](const run_failed_event& e) {
                             this->log_.error("Emulation failed at: 0x%" PRIx64 " - %s\n", e.rip, e.message.c_str());
+                            this->report_degraded_syscalls(e.degraded_syscalls);
+                        },
+                        [&](const degraded_syscall_event&) {
+                            // The emulator logs every call it answers with the fallback.
                         },
                         [&](const instruction_summary_event& e) {
                             this->log_.print(color::white, "Instruction summary:\n");
@@ -330,6 +335,26 @@ namespace sogen
           private:
             logger& log_;
             console_reporter_settings settings_{};
+
+            void report_degraded_syscalls(const std::vector<degraded_syscall_count>& syscalls) const
+            {
+                if (syscalls.empty())
+                {
+                    return;
+                }
+
+                std::string list{};
+                for (const auto& syscall : syscalls)
+                {
+                    if (!list.empty())
+                    {
+                        list += ", ";
+                    }
+                    list += syscall.syscall_name + " (" + std::to_string(syscall.count) + ")";
+                }
+
+                this->log_.warn("Run degraded: unimplemented win32k syscalls were answered with 0: %s\n", list.c_str());
+            }
         };
     }
 

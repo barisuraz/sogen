@@ -71,10 +71,63 @@ namespace sogen
         }
     }
 
-    void syscall_dispatcher::dispatch(windows_emulator& win_emu, vcpu_context& vcpu)
+    namespace
     {
         constexpr uint32_t k_win32k_service_table = 0x1000;
+        constexpr uint32_t k_error_call_not_implemented = 120;
 
+        bool is_win32k_service(const uint64_t syscall_id)
+        {
+            return (syscall_id & k_win32k_service_table) != 0;
+        }
+
+        // 0 only reads as failure from services returning BOOL, handles or counts. The win32k table also holds services
+        // that return NTSTATUS or a Win32 error code, where 0 is success with nothing written: DirectX kernel thunks
+        // (NtGdiDd*), composition and DXGK services (no NtUser/NtGdi prefix) and the NtUser services below.
+        bool may_answer_with_zero(const std::string_view name)
+        {
+            static constexpr std::array<std::string_view, 15> k_status_returning_user_services = {
+                "NtUserBuildHimcList",
+                "NtUserBuildNameList",
+                "NtUserBuildPropList",
+                "NtUserCheckAccessForIntegrityLevel",
+                "NtUserConsoleControl",
+                "NtUserCreateDCompositionHwndTarget",
+                "NtUserCtxDisplayIOCtl",
+                "NtUserDisplayConfigSetDeviceInfo",
+                "NtUserGetDisplayConfigBufferSizes",
+                "NtUserQueryInformationThread",
+                "NtUserRemoteConnect",
+                "NtUserResolveDesktopForWOW",
+                "NtUserSetDisplayConfig",
+                "NtUserSetInformationThread",
+                "NtUserTestForInteractiveUser",
+            };
+
+            if (name.starts_with("NtGdiDd"))
+            {
+                return false;
+            }
+
+            if (!name.starts_with("NtUser") && !name.starts_with("NtGdi"))
+            {
+                return false;
+            }
+
+            return std::ranges::find(k_status_returning_user_services, name) == k_status_returning_user_services.end();
+        }
+
+        void answer_unimplemented_win32k_syscall(const syscall_context& c, const uint32_t syscall_id, const std::string& name)
+        {
+            c.win_emu.log.warn("Unimplemented win32k syscall answered with 0: %s - 0x%X\n", name.c_str(), syscall_id);
+            set_guest_last_error(c, k_error_call_not_implemented);
+            c.win_emu.abi().return_value(c.emu, 0);
+            c.win_emu.callbacks.on_degraded_syscall(syscall_id, name);
+        }
+    }
+
+    void syscall_dispatcher::dispatch(windows_emulator& win_emu, vcpu_context& vcpu)
+    {
         const scheduler_clock::scope time_scope{win_emu.scheduling_clock()};
         auto& emu = vcpu.cpu;
         auto& context = win_emu.process;
@@ -116,7 +169,11 @@ namespace sogen
                 }
             }
 
-            if (!entry->second.handler)
+            const auto win32k_service = is_win32k_service(syscall_id);
+            const auto use_fallback = !entry->second.handler && win32k_service && win_emu.stubs_unimplemented_win32k_syscalls() &&
+                                      may_answer_with_zero(entry->second.name);
+
+            if (!entry->second.handler && !use_fallback)
             {
                 win_emu.log.error("Unimplemented syscall: %s - 0x%X (raw: 0x%X)\n", entry->second.name.c_str(), syscall_id, raw_syscall_id);
                 win_emu.record_stop(stop_reason::unimplemented_syscall, entry->second.name);
@@ -127,12 +184,19 @@ namespace sogen
 
             // Like KiSystemCall64, a win32k service first runs the GDI calls gdi32 batched in the TEB, so their output
             // is in place before anything the service does. Apps rely on this to read DIB sections they just drew to.
-            if ((syscall_id & k_win32k_service_table) != 0)
+            if (win32k_service)
             {
                 syscalls::flush_gdi_batch(c);
             }
 
-            entry->second.handler(c);
+            if (use_fallback)
+            {
+                answer_unimplemented_win32k_syscall(c, static_cast<uint32_t>(syscall_id), entry->second.name);
+            }
+            else
+            {
+                entry->second.handler(c);
+            }
 
             if (c.retrigger_syscall)
             {

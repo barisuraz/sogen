@@ -269,6 +269,7 @@ namespace sogen::py
             settings.fake_env.number_of_processors = get_kwarg<uint32_t>(kwargs, "number_of_processors", 4);
             settings.fake_env.nt_product_type = static_cast<uint8_t>(get_kwarg<uint32_t>(kwargs, "nt_product_type", 1));
             settings.network = get_network_mode(kwargs);
+            settings.stub_unimplemented_win32k_syscalls = get_kwarg<bool>(kwargs, "stub_unimplemented_win32k_syscalls", false);
             return settings;
         }
 

@@ -52,16 +52,25 @@ namespace sogen
         std::vector<std::string> arguments{};
     };
 
+    struct degraded_syscall_count
+    {
+        uint32_t syscall_id{};
+        std::string syscall_name{};
+        uint64_t count{};
+    };
+
     struct run_finished_event : summary_event
     {
         bool success{};
         std::optional<uint32_t> exit_status{};
+        std::vector<degraded_syscall_count> degraded_syscalls{};
     };
 
     struct run_failed_event : summary_event
     {
         uint64_t rip{};
         std::string message{};
+        std::vector<degraded_syscall_count> degraded_syscalls{};
     };
 
     struct instruction_summary_entry
@@ -294,6 +303,12 @@ namespace sogen
         uint32_t fail_code{};
     };
 
+    struct degraded_syscall_event : observation_event
+    {
+        uint32_t syscall_id{};
+        std::string syscall_name{};
+    };
+
     using analysis_event =
         std::variant<run_started_event, run_finished_event, run_failed_event, instruction_summary_event, buffered_stdout_event,
                      stdout_chunk_event, suspicious_activity_event, debug_string_event, generic_activity_event, generic_access_event,
@@ -302,6 +317,6 @@ namespace sogen
                      module_unload_event, import_read_event, import_write_event, object_access_event, environment_access_event,
                      function_execution_event, entry_point_execution_event, foreign_code_transition_event, section_first_execute_event,
                      rdtsc_event, rdtscp_event, cpuid_event, syscall_event, foreign_module_read_event, executable_read_event,
-                     executable_write_event, fast_fail_event>;
+                     executable_write_event, fast_fail_event, degraded_syscall_event>;
 
 } // namespace sogen

@@ -99,6 +99,7 @@ namespace sogen
             std::optional<bool> instruction_precision{};
             bool native_timing{false};
             bool keep_guest_time{false};
+            bool stub_unimplemented_win32k_syscalls{false};
             uint32_t vcpu_count{1};
             std::filesystem::path registry_path{get_current_binary_dir() / "registry"};
             std::vector<std::filesystem::path> registry_files{};
@@ -169,6 +170,10 @@ namespace sogen
             if (options.elevated)
             {
                 arguments.emplace_back("--elevated");
+            }
+            if (options.stub_unimplemented_win32k_syscalls)
+            {
+                arguments.emplace_back("--stub-win32k");
             }
             if (options.reproducible)
             {
@@ -572,6 +577,7 @@ namespace sogen
                 c.emit_summary<run_failed_event>([&](auto& event) {
                     event.rip = win_emu.active_cpu().read_instruction_pointer();
                     event.message = std::move(message);
+                    event.degraded_syscalls = c.degraded_syscall_counts();
                 });
                 flush_reporters(c);
                 return false;
@@ -655,6 +661,7 @@ namespace sogen
             c.emit_summary<run_finished_event>([&](auto& event) {
                 event.success = success;
                 event.exit_status = static_cast<uint32_t>(*exit_status);
+                event.degraded_syscalls = c.degraded_syscall_counts();
             });
             flush_reporters(c);
             return success;
@@ -725,6 +732,7 @@ namespace sogen
                 .network = options.network,
                 .spoof_gpu_features = options.spoof_gpu_features,
                 .elevated = options.elevated,
+                .stub_unimplemented_win32k_syscalls = options.stub_unimplemented_win32k_syscalls,
             };
         }
 
@@ -1263,6 +1271,9 @@ namespace sogen
             app.add_flag("--spoof-gpu-features", options.spoof_gpu_features,
                          "Report Vulkan features DXVK requires even if the GPU lacks them (e.g. Mali)");
             app.add_flag("--elevated", options.elevated, "Run the process with an elevated administrator token");
+            app.add_flag("--stub-win32k", options.stub_unimplemented_win32k_syscalls,
+                         "Answer unimplemented win32k syscalls with 0 and ERROR_CALL_NOT_IMPLEMENTED instead of stopping; "
+                         "the run is then reported as degraded");
             app.add_flag("--inst-precision,!--no-inst-precision", options.instruction_precision,
                          "Enable or disable per-instruction precision (default: on, off on HVF unless --reproducible)");
             app.add_flag("--call-count", options.prepend_call_count, "Prefix function and syscall lines with a traced-call count");

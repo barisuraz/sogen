@@ -374,6 +374,22 @@ namespace sogen
             c.emit_observation<fast_fail_event>([&](auto& event) { event.fail_code = fail_code; });
         }
 
+        void handle_degraded_syscall(const analysis_context& c, const uint32_t syscall_id, const std::string_view syscall_name)
+        {
+            auto& entry = c.degraded_syscalls[syscall_id];
+            if (entry.count++ != 0)
+            {
+                return;
+            }
+
+            entry.syscall_id = syscall_id;
+            entry.syscall_name = std::string(syscall_name);
+            c.emit_observation<degraded_syscall_event>([&](auto& event) {
+                event.syscall_id = syscall_id;
+                event.syscall_name = entry.syscall_name;
+            });
+        }
+
         bool is_thread_alive(const analysis_context& c, const uint32_t thread_id)
         {
             for (const auto& t : c.win_emu->process.threads | std::views::values)
@@ -884,6 +900,17 @@ namespace sogen
         }
     }
 
+    std::vector<degraded_syscall_count> analysis_context::degraded_syscall_counts() const
+    {
+        std::vector<degraded_syscall_count> counts{};
+        counts.reserve(this->degraded_syscalls.size());
+        for (const auto& entry : this->degraded_syscalls | std::views::values)
+        {
+            counts.push_back(entry);
+        }
+        return counts;
+    }
+
     void register_analysis_callbacks(analysis_context& c)
     {
         auto& cb = c.win_emu->callbacks;
@@ -914,6 +941,7 @@ namespace sogen
         cb.on_suspicious_activity = make_callback(c, handle_suspicious_activity);
         cb.on_socket_activity = make_callback(c, handle_socket_activity);
         cb.on_fast_fail = make_callback(c, handle_fast_fail);
+        cb.on_degraded_syscall = make_callback(c, handle_degraded_syscall);
 
         watch_import_table(c);
     }

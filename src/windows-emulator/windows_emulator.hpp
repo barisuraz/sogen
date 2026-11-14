@@ -61,6 +61,7 @@ namespace sogen
         opt_func<void(uint64_t address)> on_instruction{};
         opt_func<void(io_device& device, std::u16string_view device_name, ULONG code)> on_ioctrl{};
         opt_func<void(uint32_t fail_code)> on_fast_fail{};
+        opt_func<void(uint32_t syscall_id, std::string_view syscall_name)> on_degraded_syscall{};
     };
 
     struct application_settings
@@ -157,6 +158,12 @@ namespace sogen
         // Gives the process an elevated administrator token. Windows then starts elevation requests such as
         // ShellExecute "runas" directly instead of going through the consent service, which is not emulated.
         bool elevated{false};
+
+        // Most win32k services return BOOL, handles or counts rather than NTSTATUS, so an unimplemented one can be answered
+        // with 0 and ERROR_CALL_NOT_IMPLEMENTED, the way a failing call reports itself, instead of stopping the emulation.
+        // Services for which 0 means success still stop it. The guest then runs on with a result it did not get from
+        // Windows: each such call is reported through on_degraded_syscall.
+        bool stub_unimplemented_win32k_syscalls{false};
 
         // The largest display mode the guest sees, one of display_modes. The display starts in it and offers no larger
         // one, so games that size their rendering by the display draw fewer pixels.
@@ -655,6 +662,11 @@ namespace sogen
             return this->elevated_;
         }
 
+        bool stubs_unimplemented_win32k_syscalls() const
+        {
+            return this->stub_unimplemented_win32k_syscalls_;
+        }
+
         // The rate of the guest's own timestamp counter while the guest reads it natively, without RDTSC interception.
         std::optional<uint64_t> native_timestamp_counter_frequency() const
         {
@@ -837,6 +849,7 @@ namespace sogen
         bool keep_guest_time_across_snapshots_{false};
         bool spoof_gpu_features_{false};
         bool elevated_{false};
+        bool stub_unimplemented_win32k_syscalls_{false};
         std::optional<display_mode> max_display_mode_{};
         uint32_t vcpu_count_{1};
         std::atomic_bool suspend_requested_{false};
