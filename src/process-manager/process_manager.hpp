@@ -221,6 +221,18 @@ namespace sogen
         }
     };
 
+    struct process_thread_create_result
+    {
+        uint32_t thread_id{};
+        uint64_t teb{};
+        process_error error{process_error::none};
+
+        explicit operator bool() const
+        {
+            return this->error == process_error::none;
+        }
+    };
+
     struct process_memory_region
     {
         uint64_t base_address{};
@@ -231,6 +243,32 @@ namespace sogen
         uint32_t protect{};
         uint32_t type{};
         std::string mapped_file{};
+        process_error error{process_error::none};
+
+        explicit operator bool() const
+        {
+            return this->error == process_error::none;
+        }
+    };
+
+    struct process_image_info
+    {
+        uint64_t transfer_address{};
+        uint64_t maximum_stack_size{};
+        uint64_t committed_stack_size{};
+        uint32_t subsystem_type{};
+        uint16_t subsystem_minor_version{};
+        uint16_t subsystem_major_version{};
+        uint16_t major_os_version{};
+        uint16_t minor_os_version{};
+        uint16_t image_characteristics{};
+        uint16_t dll_characteristics{};
+        uint16_t machine{};
+        bool image_contains_code{true};
+        uint8_t image_flags{};
+        uint32_t loader_flags{};
+        uint32_t image_file_size{};
+        uint32_t check_sum{};
         process_error error{process_error::none};
 
         explicit operator bool() const
@@ -262,6 +300,33 @@ namespace sogen
         virtual process_thread_information thread_information(uint32_t thread_id) = 0;
         virtual process_suspend_result suspend_thread(uint32_t thread_id, bool resume) = 0;
         virtual process_memory_region query_memory(uint64_t address) const = 0;
+
+        virtual process_error unmap_memory(uint64_t /*address*/)
+        {
+            return process_error::unavailable;
+        }
+
+        virtual process_memory_result map_section_view(uint64_t /*address*/, uint64_t /*size*/, memory_permission /*permission*/,
+                                                       std::span<const uint8_t> /*initial_data*/, uint64_t /*highest_address*/ = 0)
+        {
+            return {.error = process_error::unavailable};
+        }
+
+        virtual process_thread_create_result create_thread(uint64_t /*start_address*/, uint64_t /*argument*/, uint64_t /*stack_size*/,
+                                                           uint32_t /*create_flags*/)
+        {
+            return {.error = process_error::unavailable};
+        }
+
+        virtual process_error queue_apc(uint32_t /*thread_id*/, uint64_t /*apc_routine*/, uint64_t /*arg1*/, uint64_t /*arg2*/,
+                                        uint64_t /*arg3*/, uint32_t /*apc_flags*/)
+        {
+            return process_error::unavailable;
+        }
+        virtual process_image_info image_information() const
+        {
+            return {.error = process_error::unavailable};
+        }
     };
 
     struct process_manager
@@ -323,6 +388,34 @@ namespace sogen
         }
 
         virtual process_memory_region query_memory(managed_process /*process*/, uint64_t /*address*/) const
+        {
+            return {.error = process_error::unavailable};
+        }
+
+        virtual process_error unmap_memory(managed_process /*process*/, uint64_t /*address*/)
+        {
+            return process_error::unavailable;
+        }
+
+        virtual process_memory_result map_section_view(managed_process /*process*/, uint64_t /*address*/, uint64_t /*size*/,
+                                                       memory_permission /*permission*/, std::span<const uint8_t> /*initial_data*/,
+                                                       uint64_t /*highest_address*/ = 0)
+        {
+            return {.error = process_error::unavailable};
+        }
+
+        virtual process_thread_create_result create_thread(managed_process /*process*/, uint64_t /*start_address*/,
+                                                           uint64_t /*argument*/, uint64_t /*stack_size*/, uint32_t /*create_flags*/)
+        {
+            return {.error = process_error::unavailable};
+        }
+
+        virtual process_error queue_apc(managed_process /*process*/, uint32_t /*thread_id*/, uint64_t /*apc_routine*/,
+                                        uint64_t /*arg1*/, uint64_t /*arg2*/, uint64_t /*arg3*/, uint32_t /*apc_flags*/)
+        {
+            return process_error::unavailable;
+        }
+        virtual process_image_info image_information(managed_process /*process*/) const
         {
             return {.error = process_error::unavailable};
         }

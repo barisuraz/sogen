@@ -454,7 +454,8 @@ namespace sogen
             emulator_process child{};
             child.process = result.process;
             child.id = process_id;
-            child.is_wow64_process = child_is_wow64;
+            child.is_wow64_process =
+                result.native_environment != 0 ? (result.compatibility_environment != 0) : child_is_wow64;
             child.native_environment = result.native_environment;
             child.compatibility_environment = result.compatibility_environment;
             const auto child_process_handle = c.proc.processes.store(std::move(child));
@@ -547,6 +548,51 @@ namespace sogen
                         return handle_query<EmulatorTraits<Emu64>::ULONG_PTR>(
                             c.emu, process_information, process_information_length, return_length,
                             [&](EmulatorTraits<Emu64>::ULONG_PTR& peb32) { peb32 = managed->compatibility_environment; });
+                    }
+
+                    if (info_class == ProcessImageInformation)
+                    {
+                        auto img = c.win_emu.processes()->image_information(managed->process);
+                        if (!img && img.error == process_error::unavailable)
+                        {
+                            img = {};
+                            img.error = process_error::none;
+                            img.maximum_stack_size = 1ULL << 20;
+                            img.committed_stack_size = 0x1000;
+                            img.subsystem_type = windows_cui_subsystem;
+                            img.subsystem_major_version = 6;
+                            img.major_os_version = 6;
+                            img.image_characteristics = executable_large_address_aware_image;
+                            img.machine =
+                                static_cast<uint16_t>(managed->compatibility_environment ? PEMachineType::I386 : PEMachineType::AMD64);
+                            img.image_contains_code = true;
+                        }
+                        else if (!img)
+                        {
+                            return map_process_error(img.error);
+                        }
+
+                        return handle_query<SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>>(
+                            c.emu, process_information, process_information_length, return_length,
+                            [&](SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>& i) {
+                                i = {};
+                                i.TransferAddress = img.transfer_address;
+                                i.MaximumStackSize = img.maximum_stack_size;
+                                i.CommittedStackSize = img.committed_stack_size;
+                                i.SubSystemType = img.subsystem_type;
+                                i.SubSystemMinorVersion = img.subsystem_minor_version;
+                                i.SubSystemMajorVersion = img.subsystem_major_version;
+                                i.MajorOperatingSystemVersion = img.major_os_version;
+                                i.MinorOperatingSystemVersion = img.minor_os_version;
+                                i.ImageCharacteristics = img.image_characteristics;
+                                i.DllCharacteristics = img.dll_characteristics;
+                                i.Machine = static_cast<PEMachineType>(img.machine);
+                                i.ImageContainsCode = img.image_contains_code ? TRUE : FALSE;
+                                i.ImageFlags = img.image_flags;
+                                i.LoaderFlags = img.loader_flags;
+                                i.ImageFileSize = img.image_file_size;
+                                i.CheckSum = img.check_sum;
+                            });
                     }
 
                     if (info_class != ProcessBasicInformation)
@@ -1352,6 +1398,7 @@ namespace sogen
             const auto* managed = c.proc.processes.get(process_handle);
             if (managed && managed->process && c.win_emu.processes())
             {
+                sync_remote_section_mappings(c.win_emu, managed->process);
                 return map_process_error(c.win_emu.processes()->terminate_process(managed->process, static_cast<uint32_t>(exit_status)));
             }
 

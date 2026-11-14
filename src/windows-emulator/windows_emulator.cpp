@@ -3,6 +3,9 @@
 #include "keyboard_layout.hpp"
 
 #include "cpu_context.hpp"
+#include "memory_utils.hpp"
+
+#include <cstring>
 
 #include <utils/io.hpp>
 #include <utils/timer.hpp>
@@ -2178,6 +2181,7 @@ namespace sogen
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
 
+            sync_remote_section_mappings(*this);
             this->dump_exception_trace();
             this->dump_lock_profile();
             return;
@@ -2228,8 +2232,89 @@ namespace sogen
             }
         }
 
+        sync_remote_section_mappings(*this);
         this->dump_exception_trace();
         this->dump_lock_profile();
+    }
+
+    void sync_remote_section_mappings(windows_emulator& win_emu, const std::optional<managed_process> filter)
+    {
+        auto* manager = win_emu.processes();
+        if (!manager || win_emu.process.remote_section_mappings.empty())
+        {
+            return;
+        }
+
+        constexpr uint64_t chunk_size = 0x1000;
+        std::vector<uint8_t> current{};
+
+        for (auto& mapping : win_emu.process.remote_section_mappings)
+        {
+            if (filter && mapping.process != *filter)
+            {
+                continue;
+            }
+            if (mapping.size == 0)
+            {
+                continue;
+            }
+
+            current.resize(static_cast<size_t>(mapping.size));
+            bool ok = false;
+            if (mapping.view_storage_id != 0)
+            {
+                ok = win_emu.process.section_views.read_storage(mapping.view_storage_id, mapping.offset, current);
+            }
+            else if (mapping.backing_address != 0)
+            {
+                ok = win_emu.memory.try_read_memory(mapping.backing_address + mapping.offset, current.data(), current.size());
+            }
+
+            if (!ok)
+            {
+                continue;
+            }
+
+            auto write_slice = [&](const uint64_t off, const size_t len) {
+                const std::span<const uint8_t> slice(current.data() + off, len);
+                if (manager->write_memory(mapping.process, mapping.remote_address + off, slice))
+                {
+                    return true;
+                }
+
+                const auto region = manager->query_memory(mapping.process, mapping.remote_address + off);
+                if (manager->protect_memory(mapping.process, mapping.remote_address + off, len, memory_permission::read_write))
+                {
+                    const auto retry = manager->write_memory(mapping.process, mapping.remote_address + off, slice);
+                    const auto old_perm = region ? try_map_nt_to_emulator_protection(region.protect) : std::nullopt;
+                    manager->protect_memory(mapping.process, mapping.remote_address + off, len,
+                                            old_perm ? old_perm->flattened() : memory_permission::read_exec);
+                    return static_cast<bool>(retry);
+                }
+                return false;
+            };
+
+            if (mapping.last_synced.size() != current.size())
+            {
+                if (write_slice(0, current.size()))
+                {
+                    mapping.last_synced = std::move(current);
+                }
+                continue;
+            }
+
+            for (uint64_t off = 0; off < current.size(); off += chunk_size)
+            {
+                const auto len = static_cast<size_t>(std::min<uint64_t>(chunk_size, current.size() - off));
+                if (std::memcmp(current.data() + off, mapping.last_synced.data() + off, len) != 0)
+                {
+                    if (write_slice(off, len))
+                    {
+                        std::memcpy(mapping.last_synced.data() + off, current.data() + off, len);
+                    }
+                }
+            }
+        }
     }
 
     void windows_emulator::deliver_raw_input(const process_context::raw_input_payload& payload, const hwnd explicit_target)

@@ -1098,6 +1098,7 @@ namespace sogen
         }
 
         active_thread = this->threads.get(buffer.read<uint64_t>());
+        this->remote_section_mappings.clear();
     }
 
     void process_context::prepare_for_state_restore(windows_emulator& win_emu)

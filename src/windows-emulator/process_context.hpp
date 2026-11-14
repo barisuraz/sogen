@@ -733,6 +733,19 @@ namespace sogen
         user_handle_store<handle_types::cursor, cursor_icon> cursor_icons{user_handles};
         handle_store<handle_types::deferred_window_positions, deferred_window_positions> deferred_window_position_batches{};
         handle_store<handle_types::registry, registry_key> registry_keys{};
+        struct remote_section_mapping
+        {
+            managed_process process{};
+            uint64_t remote_address{};
+            uint64_t size{};
+            uint64_t view_storage_id{};
+            uint64_t backing_address{};
+            uint64_t offset{};
+            std::vector<uint8_t> last_synced{};
+        };
+
+        std::vector<remote_section_mapping> remote_section_mappings{};
+
         handle_store<handle_types::process, emulator_process> processes{};
         handle_store<handle_types::managed_thread, managed_process_thread> managed_threads{};
         handle_store<handle_types::debug_object, debug_object> debug_objects{};

@@ -16,6 +16,25 @@ namespace sogen
     {
         namespace
         {
+            NTSTATUS map_remote_thread_error(const process_error error)
+            {
+                switch (error)
+                {
+                case process_error::none:
+                    return STATUS_SUCCESS;
+                case process_error::invalid_process:
+                    return STATUS_INVALID_HANDLE;
+                case process_error::permission_denied:
+                    return STATUS_ACCESS_DENIED;
+                case process_error::resource_limit:
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                case process_error::unavailable:
+                    return STATUS_NOT_SUPPORTED;
+                default:
+                    return STATUS_UNSUCCESSFUL;
+                }
+            }
+
             // The child answers with its whole context; the caller's buffer keeps the ContextFlags it asked with.
             NTSTATUS get_child_thread_context(const syscall_context& c, const managed_process_thread& thread, const uint64_t context,
                                               const bool wow64)
@@ -1107,6 +1126,8 @@ namespace sogen
                     return STATUS_UNSUCCESSFUL;
                 }
 
+                sync_remote_section_mappings(c.win_emu, managed->process);
+
                 if (managed->resume_observed)
                 {
                     const auto result = manager->suspend_thread(managed->process, managed->thread_id, true);
@@ -1550,11 +1571,6 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER_7;
             }
 
-            if (!c.proc.is_current_process_handle(process_handle))
-            {
-                return STATUS_NOT_SUPPORTED;
-            }
-
             if (maximum_stack_size != 0 && stack_size > maximum_stack_size)
             {
                 return STATUS_INVALID_PARAMETER;
@@ -1580,6 +1596,61 @@ namespace sogen
                 }
 
                 attribute_count = static_cast<size_t>((total_length - header_size) / entry_size);
+            }
+
+            if (!c.proc.is_current_process_handle(process_handle))
+            {
+                const auto* managed = c.proc.processes.get(process_handle);
+                auto* manager = c.win_emu.processes();
+                if (!managed || !managed->process || !manager)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                sync_remote_section_mappings(c.win_emu, managed->process);
+
+                const uint64_t requested_stack = maximum_stack_size != 0 ? maximum_stack_size : stack_size;
+                const auto created = manager->create_thread(managed->process, start_routine, argument, requested_stack, create_flags);
+                if (!created)
+                {
+                    return map_remote_thread_error(created.error);
+                }
+
+                managed_process_thread remote_thread{};
+                remote_thread.process = managed->process;
+                remote_thread.process_id = managed->id;
+                remote_thread.thread_id = created.thread_id;
+                remote_thread.resume_observed = true;
+                const auto h = c.proc.managed_threads.store(std::move(remote_thread));
+                thread_handle.write(h);
+
+                if (attribute_list)
+                {
+                    const emulator_object<PS_ATTRIBUTE<EmulatorTraits<Emu64>>> attributes{
+                        c.emu, attribute_list.value() + offsetof(PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>, Attributes)};
+
+                    for (size_t i = 0; i < attribute_count; ++i)
+                    {
+                        attributes.access(
+                            [&](const PS_ATTRIBUTE<EmulatorTraits<Emu64>>& attribute) {
+                                const auto type = attribute.Attribute & PS_ATTRIBUTE_NUMBER_MASK;
+                                if (type == PsAttributeClientId)
+                                {
+                                    CLIENT_ID64 client_id{};
+                                    client_id.UniqueProcess = managed->id;
+                                    client_id.UniqueThread = created.thread_id;
+                                    write_attribute(c.emu, attribute, client_id);
+                                }
+                                else if (type == PsAttributeTebAddress && created.teb != 0)
+                                {
+                                    write_attribute(c.emu, attribute, created.teb);
+                                }
+                            },
+                            i);
+                    }
+                }
+
+                return STATUS_SUCCESS;
             }
 
             uint64_t actual_stack_size = maximum_stack_size;
@@ -1677,6 +1748,20 @@ namespace sogen
             if (apc_flags & ~valid_apc_flags)
             {
                 return STATUS_INVALID_PARAMETER;
+            }
+
+            if (const auto* managed = c.proc.managed_threads.get(thread_handle))
+            {
+                auto* manager = c.win_emu.processes();
+                if (!manager)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                sync_remote_section_mappings(c.win_emu, managed->process);
+                return map_remote_thread_error(
+                    manager->queue_apc(managed->process, managed->thread_id, apc_routine, apc_argument1, apc_argument2, apc_argument3,
+                                       apc_flags));
             }
 
             auto* thread = thread_handle == CURRENT_THREAD ? c.vcpu.active_thread : c.proc.threads.get(thread_handle);

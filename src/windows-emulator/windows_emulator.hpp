@@ -964,4 +964,6 @@ namespace sogen
         void occupy_idle_first_vcpu(emulator_thread* preferred);
     };
 
+    void sync_remote_section_mappings(windows_emulator& win_emu, std::optional<managed_process> filter = std::nullopt);
+
 } // namespace sogen

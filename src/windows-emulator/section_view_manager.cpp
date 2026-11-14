@@ -2,6 +2,8 @@
 #include "section_view_manager.hpp"
 #include "memory_manager.hpp"
 
+#include <cstring>
+
 namespace sogen
 {
     namespace
@@ -32,6 +34,22 @@ namespace sogen
     {
         const auto entry = this->storages_.find(storage_id);
         return entry == this->storages_.end() ? 0 : entry->second.memory.size();
+    }
+
+    bool section_view_manager::read_storage(const uint64_t storage_id, const uint64_t offset, const std::span<uint8_t> output) const
+    {
+        const auto entry = this->storages_.find(storage_id);
+        if (entry == this->storages_.end() || offset > entry->second.memory.size() ||
+            output.size() > entry->second.memory.size() - offset)
+        {
+            return false;
+        }
+
+        if (!output.empty())
+        {
+            std::memcpy(output.data(), entry->second.memory.data() + offset, output.size());
+        }
+        return true;
     }
 
     uint64_t section_view_manager::map_view(memory_manager& memory, const uint64_t storage_id, const uint64_t offset, const size_t size,

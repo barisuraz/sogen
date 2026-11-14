@@ -2,7 +2,11 @@
 #include "../emulator_utils.hpp"
 #include "../syscall_utils.hpp"
 #include "../memory_manager.hpp"
+#include "../memory_utils.hpp"
 
+#include <algorithm>
+#include <cstring>
+#include <platform/win_pefile.hpp>
 #include <utils/io.hpp>
 
 namespace sogen
@@ -306,6 +310,464 @@ namespace sogen
 
                 return std::nullopt;
             }
+
+            memory_permission get_pe_section_permissions(const IMAGE_SECTION_HEADER& sec, const PEMachineType machine)
+            {
+                auto perms = memory_permission::none;
+                if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+                    (machine == PEMachineType::ARM64EC && (sec.Characteristics & IMAGE_SCN_CNT_CODE)))
+                {
+                    perms |= memory_permission::exec;
+                }
+                if (sec.Characteristics & IMAGE_SCN_MEM_READ)
+                {
+                    perms |= memory_permission::read;
+                }
+                if (sec.Characteristics & IMAGE_SCN_MEM_WRITE)
+                {
+                    perms |= memory_permission::write;
+                }
+                return perms;
+            }
+
+            template <typename T>
+            void apply_image_buffer_relocations(std::vector<uint8_t>& image, const PEOptionalHeader_t<T>& optional_header,
+                                                const uint64_t mapped_base)
+            {
+                const auto delta = mapped_base - optional_header.ImageBase;
+                if (delta == 0)
+                {
+                    return;
+                }
+
+                const auto& dir = optional_header.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_BASE_RELOCATION) || dir.VirtualAddress >= image.size() ||
+                    dir.Size > image.size() - dir.VirtualAddress)
+                {
+                    return;
+                }
+
+                uint64_t reloc_off = dir.VirtualAddress;
+                const uint64_t reloc_end = reloc_off + dir.Size;
+
+                auto add_val = [&]<typename Val>(const uint64_t off, const uint64_t addend) {
+                    if (off > image.size() || sizeof(Val) > image.size() - off)
+                    {
+                        return;
+                    }
+                    Val v{};
+                    std::memcpy(&v, image.data() + off, sizeof(Val));
+                    v = static_cast<Val>(v + addend);
+                    std::memcpy(image.data() + off, &v, sizeof(Val));
+                };
+
+                while (reloc_off + sizeof(IMAGE_BASE_RELOCATION) <= reloc_end)
+                {
+                    IMAGE_BASE_RELOCATION block{};
+                    std::memcpy(&block, image.data() + reloc_off, sizeof(block));
+                    if (block.SizeOfBlock <= sizeof(IMAGE_BASE_RELOCATION) || block.SizeOfBlock > reloc_end - reloc_off)
+                    {
+                        break;
+                    }
+
+                    const size_t entry_count = (block.SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                    const uint64_t entries_off = reloc_off + sizeof(IMAGE_BASE_RELOCATION);
+                    reloc_off += block.SizeOfBlock;
+
+                    for (size_t i = 0; i < entry_count; ++i)
+                    {
+                        uint16_t entry{};
+                        std::memcpy(&entry, image.data() + entries_off + i * sizeof(uint16_t), sizeof(entry));
+                        const int type = entry >> 12;
+                        const uint64_t target_off = static_cast<uint64_t>(block.VirtualAddress) + (entry & 0xFFFu);
+
+                        switch (type)
+                        {
+                        case IMAGE_REL_BASED_ABSOLUTE:
+                            break;
+                        case IMAGE_REL_BASED_HIGH:
+                            add_val.template operator()<WORD>(target_off, delta >> 16);
+                            break;
+                        case IMAGE_REL_BASED_LOW:
+                            add_val.template operator()<WORD>(target_off, delta);
+                            break;
+                        case IMAGE_REL_BASED_HIGHADJ:
+                            if (i + 1 < entry_count && target_off + sizeof(WORD) <= image.size())
+                            {
+                                WORD high{};
+                                int16_t low{};
+                                std::memcpy(&high, image.data() + target_off, sizeof(high));
+                                std::memcpy(&low, image.data() + entries_off + (++i) * sizeof(uint16_t), sizeof(low));
+                                const uint32_t adjusted = (static_cast<uint32_t>(high) << 16) + static_cast<uint32_t>(low) +
+                                                          static_cast<uint32_t>(delta) + 0x8000u;
+                                const WORD out_high = static_cast<WORD>(adjusted >> 16);
+                                std::memcpy(image.data() + target_off, &out_high, sizeof(out_high));
+                            }
+                            break;
+                        case IMAGE_REL_BASED_HIGHLOW:
+                            add_val.template operator()<DWORD>(target_off, delta);
+                            break;
+                        case IMAGE_REL_BASED_DIR64:
+                            add_val.template operator()<ULONGLONG>(target_off, delta);
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+                }
+            }
+
+            template <typename T>
+            NTSTATUS map_remote_pe_image(
+                const syscall_context& c, const emulator_process& managed, const std::vector<std::byte>& file_data,
+                const uint64_t zero_bits, const emulator_object<uint64_t>& base_address,
+                const emulator_object<EMULATOR_CAST(EmulatorTraits<Emu64>::SIZE_T, SIZE_T)>& view_size)
+            {
+                auto* manager = c.win_emu.processes();
+                if (!manager || file_data.size() < sizeof(PEDosHeader_t))
+                {
+                    return STATUS_FILE_INVALID;
+                }
+
+                PEDosHeader_t dos{};
+                std::memcpy(&dos, file_data.data(), sizeof(dos));
+                if (dos.e_magic != PEDosHeader_t::k_Magic || dos.e_lfanew < 0 ||
+                    static_cast<uint64_t>(dos.e_lfanew) + sizeof(PENTHeaders_t<T>) > file_data.size())
+                {
+                    return STATUS_FILE_INVALID;
+                }
+
+                PENTHeaders_t<T> nt{};
+                std::memcpy(&nt, file_data.data() + dos.e_lfanew, sizeof(nt));
+                if (nt.Signature != PENTHeaders_t<T>::k_Signature || nt.OptionalHeader.Magic != PEOptionalHeader_t<T>::k_Magic)
+                {
+                    return STATUS_FILE_INVALID;
+                }
+
+                const uint64_t image_size = page_align_up(nt.OptionalHeader.SizeOfImage);
+                if (image_size == 0)
+                {
+                    return STATUS_FILE_INVALID;
+                }
+
+                const uint64_t preferred_base = nt.OptionalHeader.ImageBase;
+                const uint64_t requested_address = base_address ? base_address.read() : 0;
+                uint64_t highest = highest_address_for_zero_bits(zero_bits);
+                if constexpr (sizeof(T) == sizeof(uint32_t))
+                {
+                    highest = std::min<uint64_t>(highest, 0x7FFEFFFFULL);
+                }
+
+                if (requested_address > highest)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const uint64_t sections_off = winpe::get_first_section_offset(nt, static_cast<uint64_t>(dos.e_lfanew));
+                if (sections_off > file_data.size() ||
+                    static_cast<uint64_t>(nt.FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER) >
+                        file_data.size() - sections_off)
+                {
+                    return STATUS_FILE_INVALID;
+                }
+
+                std::vector<uint8_t> image(static_cast<size_t>(image_size), 0);
+                const size_t header_copy = std::min<size_t>({file_data.size(), image.size(), nt.OptionalHeader.SizeOfHeaders});
+                std::memcpy(image.data(), file_data.data(), header_copy);
+
+                std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+                if (!sections.empty())
+                {
+                    std::memcpy(sections.data(), file_data.data() + sections_off,
+                                sections.size() * sizeof(IMAGE_SECTION_HEADER));
+                }
+
+                for (const auto& sec : sections)
+                {
+                    const uint64_t vsize = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
+                    const uint64_t vlen = page_align_up(vsize);
+                    if (vlen == 0 || sec.VirtualAddress >= image.size() || sec.SizeOfRawData == 0 ||
+                        sec.PointerToRawData >= file_data.size())
+                    {
+                        continue;
+                    }
+
+                    const size_t avail_file = file_data.size() - sec.PointerToRawData;
+                    const size_t avail_img = image.size() - sec.VirtualAddress;
+                    const size_t copy_len =
+                        static_cast<size_t>(std::min<uint64_t>({sec.SizeOfRawData, vlen, avail_file, avail_img}));
+                    if (copy_len > 0)
+                    {
+                        std::memcpy(image.data() + sec.VirtualAddress, file_data.data() + sec.PointerToRawData, copy_len);
+                    }
+                }
+
+                process_memory_result mapped{};
+                if (requested_address != 0)
+                {
+                    mapped = manager->map_section_view(managed.process, requested_address, image_size, memory_permission::read_write,
+                                                       image, highest);
+                    if (!mapped)
+                    {
+                        return STATUS_CONFLICTING_ADDRESSES;
+                    }
+                }
+                else
+                {
+                    if (preferred_base >= MIN_ALLOCATION_ADDRESS && preferred_base <= highest &&
+                        image_size - 1 <= highest - preferred_base)
+                    {
+                        mapped = manager->map_section_view(managed.process, preferred_base, image_size,
+                                                           memory_permission::read_write, image, highest);
+                    }
+                    if (!mapped)
+                    {
+                        mapped = manager->map_section_view(managed.process, 0, image_size, memory_permission::read_write, image,
+                                                           highest);
+                    }
+                    if (!mapped)
+                    {
+                        return STATUS_NO_MEMORY;
+                    }
+                }
+
+                if (mapped.address != preferred_base)
+                {
+                    apply_image_buffer_relocations(image, nt.OptionalHeader, mapped.address);
+                    manager->write_memory(managed.process, mapped.address, image);
+                }
+
+                const bool single_region = nt.OptionalHeader.SectionAlignment < page_align_up(1);
+                if (single_region)
+                {
+                    manager->protect_memory(managed.process, mapped.address, image_size, memory_permission::all);
+                }
+                else
+                {
+                    const uint64_t hdr_len = std::min<uint64_t>(page_align_up(nt.OptionalHeader.SizeOfHeaders), image_size);
+                    if (hdr_len > 0)
+                    {
+                        manager->protect_memory(managed.process, mapped.address, hdr_len, memory_permission::read);
+                    }
+
+                    for (const auto& sec : sections)
+                    {
+                        const uint64_t vsize = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
+                        const uint64_t vlen = page_align_up(vsize);
+                        if (vlen == 0 || sec.VirtualAddress >= image_size || vlen > image_size - sec.VirtualAddress)
+                        {
+                            continue;
+                        }
+
+                        const auto perms = get_pe_section_permissions(sec, nt.FileHeader.Machine);
+                        manager->protect_memory(managed.process, mapped.address + sec.VirtualAddress, vlen, perms);
+                    }
+                }
+
+                if (view_size)
+                {
+                    view_size.write(image_size);
+                }
+                base_address.write(mapped.address);
+
+                if (!managed.is_wow64_process && nt.FileHeader.Machine == PEMachineType::I386)
+                {
+                    return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
+                }
+
+                return mapped.address != preferred_base ? STATUS_IMAGE_NOT_AT_BASE : STATUS_SUCCESS;
+            }
+
+            NTSTATUS handle_remote_map_view_of_section(
+                const syscall_context& c, section& section_entry, const emulator_process& managed,
+                const emulator_object<uint64_t>& base_address, const uint64_t zero_bits,
+                const emulator_object<LARGE_INTEGER>& section_offset,
+                const emulator_object<EMULATOR_CAST(EmulatorTraits<Emu64>::SIZE_T, SIZE_T)>& view_size,
+                const ULONG win32_protect)
+            {
+                auto* manager = c.win_emu.processes();
+                if (!manager)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
+                if (section_entry.is_image())
+                {
+                    if (const auto status = check_zero_bits_of_section(zero_bits); status != STATUS_SUCCESS)
+                    {
+                        return status;
+                    }
+
+                    std::vector<std::byte> file_data{};
+                    if (!c.win_emu.file_sys.read_file(section_entry.file_name, &file_data))
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+
+                    if (file_data.size() < sizeof(PEDosHeader_t))
+                    {
+                        return STATUS_FILE_INVALID;
+                    }
+
+                    PEDosHeader_t dos{};
+                    std::memcpy(&dos, file_data.data(), sizeof(dos));
+                    const uint64_t opt_magic_off =
+                        static_cast<uint64_t>(dos.e_lfanew) + sizeof(uint32_t) + sizeof(PEFileHeader_t);
+                    if (dos.e_magic != PEDosHeader_t::k_Magic || dos.e_lfanew < 0 ||
+                        opt_magic_off + sizeof(uint16_t) > file_data.size())
+                    {
+                        return STATUS_FILE_INVALID;
+                    }
+
+                    uint16_t magic{};
+                    std::memcpy(&magic, file_data.data() + opt_magic_off, sizeof(magic));
+                    if (magic == PEOptionalHeader_t<std::uint32_t>::k_Magic)
+                    {
+                        return map_remote_pe_image<std::uint32_t>(c, managed, file_data, zero_bits, base_address, view_size);
+                    }
+                    if (magic == PEOptionalHeader_t<std::uint64_t>::k_Magic)
+                    {
+                        return map_remote_pe_image<std::uint64_t>(c, managed, file_data, zero_bits, base_address, view_size);
+                    }
+
+                    return STATUS_FILE_INVALID;
+                }
+
+                int64_t offset = 0;
+                if (section_offset)
+                {
+                    offset = std::max<int64_t>(section_offset.read().QuadPart, 0);
+                }
+
+                const auto default_prot = map_nt_to_emulator_protection(section_entry.section_page_protection);
+                const auto req_prot = win32_protect ? try_map_nt_to_emulator_protection(win32_protect).value_or(default_prot)
+                                                    : default_prot;
+                const uint64_t requested_address = base_address ? base_address.read() : 0;
+                const uint64_t highest = highest_address_for_zero_bits(zero_bits);
+
+                if (section_entry.file_name.empty())
+                {
+                    const auto backing_size = static_cast<size_t>(page_align_up(section_entry.maximum_size));
+                    if (backing_size == 0)
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+
+                    if (section_entry.view_storage_id == 0 && section_entry.backing_address == 0)
+                    {
+                        if (section_entry.allocation_attributes != SEC_RESERVE && c.win_emu.memory.can_alias_host_memory_anywhere())
+                        {
+                            section_entry.view_storage_id = c.proc.section_views.create_storage(backing_size);
+                        }
+                        else
+                        {
+                            const auto reserve_only = section_entry.allocation_attributes == SEC_RESERVE;
+                            const auto local_highest = c.win_emu.highest_user_address();
+                            const auto backing = c.win_emu.memory.allocate_memory(
+                                backing_size, default_prot, reserve_only, 0, memory_region_kind::pagefile_section_view, local_highest);
+                            if (!backing)
+                            {
+                                return STATUS_NO_MEMORY;
+                            }
+                            section_entry.backing_address = backing;
+                        }
+                    }
+
+                    const auto aligned_offset = page_align_down(static_cast<uint64_t>(offset));
+                    if (aligned_offset >= backing_size)
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+
+                    uint64_t map_size = backing_size - aligned_offset;
+                    if (const auto req_size = view_size ? static_cast<uint64_t>(view_size.read()) : 0; req_size != 0)
+                    {
+                        if (req_size > backing_size - static_cast<uint64_t>(offset))
+                        {
+                            return STATUS_INVALID_VIEW_SIZE;
+                        }
+                        map_size = page_align_up(static_cast<uint64_t>(offset) + req_size) - aligned_offset;
+                    }
+
+                    std::vector<uint8_t> initial_data(static_cast<size_t>(map_size), 0);
+                    if (section_entry.view_storage_id != 0)
+                    {
+                        c.proc.section_views.read_storage(section_entry.view_storage_id, aligned_offset, initial_data);
+                    }
+                    else if (section_entry.backing_address != 0)
+                    {
+                        c.win_emu.memory.try_read_memory(section_entry.backing_address + aligned_offset, initial_data.data(),
+                                                         initial_data.size());
+                    }
+
+                    const auto mapped = manager->map_section_view(managed.process, requested_address, map_size, req_prot.flattened(),
+                                                                  initial_data, highest);
+                    if (!mapped)
+                    {
+                        return requested_address != 0 ? STATUS_CONFLICTING_ADDRESSES : STATUS_NO_MEMORY;
+                    }
+
+                    c.proc.remote_section_mappings.push_back(process_context::remote_section_mapping{
+                        .process = managed.process,
+                        .remote_address = mapped.address,
+                        .size = map_size,
+                        .view_storage_id = section_entry.view_storage_id,
+                        .backing_address = section_entry.backing_address,
+                        .offset = aligned_offset,
+                        .last_synced = std::move(initial_data),
+                    });
+
+                    if (view_size)
+                    {
+                        view_size.write(map_size);
+                    }
+                    base_address.write(mapped.address);
+                    ++section_entry.mapped_view_count;
+                    return STATUS_SUCCESS;
+                }
+
+                std::vector<std::byte> file_data{};
+                if (!c.win_emu.file_sys.read_file(section_entry.file_name, &file_data))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if (static_cast<uint64_t>(offset) > file_data.size())
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const auto remaining = file_data.size() - static_cast<size_t>(offset);
+                uint64_t map_size = page_align_up(remaining);
+                if (const auto req_size = view_size ? static_cast<uint64_t>(view_size.read()) : 0; req_size != 0)
+                {
+                    map_size = std::min<uint64_t>(map_size, page_align_up(req_size));
+                }
+                if (map_size == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                std::vector<uint8_t> initial_data(static_cast<size_t>(map_size), 0);
+                const size_t copy_len = std::min<size_t>(remaining, initial_data.size());
+                if (copy_len > 0)
+                {
+                    std::memcpy(initial_data.data(), file_data.data() + offset, copy_len);
+                }
+
+                const auto mapped = manager->map_section_view(managed.process, requested_address, map_size, req_prot.flattened(),
+                                                              initial_data, highest);
+                if (!mapped)
+                {
+                    return requested_address != 0 ? STATUS_CONFLICTING_ADDRESSES : STATUS_NO_MEMORY;
+                }
+
+                if (view_size)
+                {
+                    view_size.write(map_size);
+                }
+                base_address.write(mapped.address);
+                return STATUS_SUCCESS;
+            }
         }
 
         NTSTATUS handle_NtCreateSection(const syscall_context& c, const emulator_object<handle> section_handle,
@@ -496,11 +958,22 @@ namespace sogen
                                            const emulator_object<LARGE_INTEGER> section_offset,
                                            const emulator_object<EMULATOR_CAST(EmulatorTraits<Emu64>::SIZE_T, SIZE_T)> view_size,
                                            const SECTION_INHERIT /*inherit_disposition*/, const ULONG allocation_type,
-                                           const ULONG /*win32_protect*/)
+                                           const ULONG win32_protect)
         {
             if (!c.proc.is_current_process_handle(process_handle))
             {
-                return STATUS_INVALID_HANDLE;
+                if (section_handle == SHARED_SECTION || section_handle == DBWIN_BUFFER)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+                const auto* managed = c.proc.processes.get(process_handle);
+                auto* section_entry = c.proc.sections.get(section_handle);
+                if (!managed || !managed->process || !section_entry)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+                return handle_remote_map_view_of_section(c, *section_entry, *managed, base_address, zero_bits, section_offset,
+                                                         view_size, win32_protect);
             }
 
             if (section_handle == SHARED_SECTION)
@@ -839,7 +1312,29 @@ namespace sogen
         {
             if (!c.proc.is_current_process_handle(process_handle))
             {
-                return STATUS_NOT_SUPPORTED;
+                const auto* managed = c.proc.processes.get(process_handle);
+                auto* manager = c.win_emu.processes();
+                if (!managed || !managed->process || !manager)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                if (!base_address)
+                {
+                    return STATUS_NOT_MAPPED_VIEW;
+                }
+
+                std::erase_if(c.proc.remote_section_mappings, [&](const process_context::remote_section_mapping& m) {
+                    return m.process == managed->process && base_address >= m.remote_address &&
+                           base_address < m.remote_address + m.size;
+                });
+
+                const auto err = manager->unmap_memory(managed->process, base_address);
+                if (err == process_error::none)
+                {
+                    return STATUS_SUCCESS;
+                }
+                return err == process_error::invalid_process ? STATUS_INVALID_HANDLE : STATUS_NOT_MAPPED_VIEW;
             }
 
             if (!base_address)

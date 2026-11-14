@@ -5,6 +5,7 @@
 #include <memory_region.hpp>
 
 #include <map>
+#include <span>
 #include <vector>
 #include <cstdint>
 
@@ -26,6 +27,7 @@ namespace sogen
         uint64_t create_storage(size_t size);
         void release_storage(uint64_t storage_id);
         size_t storage_size(uint64_t storage_id) const;
+        bool read_storage(uint64_t storage_id, uint64_t offset, std::span<uint8_t> output) const;
 
         // Maps the view at address, or in place of a placeholder there, when it is nonzero.
         uint64_t map_view(memory_manager& memory, uint64_t storage_id, uint64_t offset, size_t size, nt_memory_permission permissions,
