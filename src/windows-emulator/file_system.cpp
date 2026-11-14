@@ -202,6 +202,24 @@ namespace sogen
         return best;
     }
 
+    // The folder right below `parent` on the way to `mount_point`, when the mount lies two or more levels below it
+    // (c:\windows\system32\wbem for a mount at c:\windows\system32\wbem\wmic.exe listed from system32).
+    static std::optional<windows_path> intermediate_folder(const windows_path& mount_point, const windows_path& parent)
+    {
+        if (mount_point.depth() <= parent.depth() + 1)
+        {
+            return std::nullopt;
+        }
+
+        auto ancestor = mount_point.parent();
+        while (ancestor.depth() > parent.depth() + 1)
+        {
+            ancestor = ancestor.parent();
+        }
+
+        return ancestor.parent() == parent ? std::optional{ancestor} : std::nullopt;
+    }
+
     std::optional<struct compat_stat> file_system::stat(const windows_path& path) const
     {
         const auto resolved = this->resolve(path);
@@ -210,7 +228,22 @@ namespace sogen
             return std::nullopt;
         }
 
-        return resolved->provider->stat(resolved->relative);
+        auto result = resolved->provider->stat(resolved->relative);
+        if (result)
+        {
+            return result;
+        }
+
+        // A folder that exists only because something is mounted below it is a directory, with its parent's times.
+        const auto normalized = path.lexically_normal();
+        if (normalized.depth() > 0 && std::ranges::any_of(this->mounts_, [&](const auto& mount) {
+                return intermediate_folder(mount.first, normalized.parent()) == normalized;
+            }))
+        {
+            return this->stat(normalized.parent());
+        }
+
+        return result;
     }
 
     std::vector<directory_entry> file_system::list_directory(const windows_path& path) const
@@ -250,6 +283,30 @@ namespace sogen
             });
         }
 
+        // folders that exist only because something is mounted deeper below them
+        for (const auto& [mount_point, entry] : this->mounts_)
+        {
+            const auto folder = intermediate_folder(mount_point, normalized);
+            if (!folder)
+            {
+                continue;
+            }
+
+            auto name = folder->leaf();
+            if (std::ranges::any_of(entries, [&](const directory_entry& existing) {
+                    return utils::string::to_lower(existing.name) == name; //
+                }))
+            {
+                continue;
+            }
+
+            entries.emplace_back(directory_entry{
+                .name = std::move(name),
+                .is_directory = true,
+                .stat = this->stat(normalized),
+            });
+        }
+
         return entries;
     }
 
@@ -272,6 +329,20 @@ namespace sogen
             auto name = mount_point.leaf();
             std::erase_if(names, [&](const std::u16string& existing) { return utils::string::to_lower(existing) == name; });
             names.push_back(std::move(name));
+        }
+        for (const auto& [mount_point, entry] : this->mounts_)
+        {
+            const auto folder = intermediate_folder(mount_point, normalized);
+            if (!folder)
+            {
+                continue;
+            }
+
+            auto name = folder->leaf();
+            if (std::ranges::none_of(names, [&](const std::u16string& existing) { return utils::string::to_lower(existing) == name; }))
+            {
+                names.push_back(std::move(name));
+            }
         }
         return names;
     }
