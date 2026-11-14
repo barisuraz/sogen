@@ -261,8 +261,15 @@ namespace sogen::py
             settings.emulation_root = get_kwarg<std::filesystem::path>(kwargs, "emulation_root", {});
             settings.registry_directory =
                 get_kwarg<std::filesystem::path>(kwargs, "registry_directory", std::filesystem::path{"./registry"});
-            settings.root_mode =
-                parse_python_filesystem_mode(get_kwarg<std::string>(kwargs, "root_mode", std::string(to_string(default_root_mode))));
+            // "cow" keeps the emulation root read-only and puts every write to its drives into root_layer.
+            const auto root_mode = get_kwarg<std::string>(kwargs, "root_mode", std::string(to_string(default_root_mode)));
+            const auto parsed_root_mode = parse_root_mode(root_mode);
+            if (!parsed_root_mode)
+            {
+                throw std::invalid_argument("root_mode must be 'ro', 'rw' or 'cow', not '" + root_mode + "'");
+            }
+            settings.root_mode = *parsed_root_mode;
+            settings.root_layer = get_kwarg<std::filesystem::path>(kwargs, "root_layer", {});
             parse_path_mappings(kwargs.contains("path_mappings") ? kwargs["path_mappings"] : nb::none(), settings.mounts);
             parse_mounts(kwargs.contains("mounts") ? kwargs["mounts"] : nb::none(), settings.mounts);
             settings.port_mappings = parse_port_mappings(kwargs.contains("port_mappings") ? kwargs["port_mappings"] : nb::none());
