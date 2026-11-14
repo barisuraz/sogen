@@ -2,6 +2,7 @@
 
 #include "sogen_internal.hpp"
 #include <windows_emulator.hpp>
+#include <registry/registry_file.hpp>
 
 namespace sogen::py
 {
@@ -314,6 +315,14 @@ namespace sogen::py
             .def("read_register_bytes", nb::overload_cast<arm64_register, size_t>(&sogen_windows_emulator::read_register_bytes, nb::const_))
             .def("write_register_bytes",
                  nb::overload_cast<arm64_register, const nb::bytes&>(&sogen_windows_emulator::write_register_bytes, nb::const_))
+            // Imports a .reg file ("Windows Registry Editor Version 5.00") into the in-memory registry, as the analyzer's
+            // --reg-file does after it created the emulator. No hive file on disk is written or changed. Call it before start().
+            .def(
+                "import_registry_file",
+                [](const sogen_windows_emulator& self, const std::filesystem::path& file) {
+                    import_registry_file(self.native().registry, file);
+                },
+                nb::arg("path"))
             .def("get_host_port", &sogen_windows_emulator::get_host_port)
             .def("get_emulator_port", &sogen_windows_emulator::get_emulator_port)
             .def("map_port", &sogen_windows_emulator::map_port);
