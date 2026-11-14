@@ -3898,6 +3898,34 @@ namespace sogen
             return TRUE;
         }
 
+        // gdi32's GetDCOrgEx asks for point 0x60: the screen position of the DC's origin. Window DCs here always draw to
+        // the client area (GetDCEx ignores DCX_WINDOW), so that is the client area's top-left corner; other DCs are at 0,0.
+        BOOL handle_NtGdiGetDCPoint(const syscall_context& c, const hdc dc, const uint32_t point_kind, const emulator_pointer point)
+        {
+            constexpr uint32_t k_dc_point_origin = 0x60;
+
+            uint64_t dc_attr = 0;
+            if (point_kind != k_dc_point_origin || point == 0 ||
+                !get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr))
+            {
+                return FALSE;
+            }
+
+            POINT origin{};
+            const auto state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (state != c.proc.gdi_dc_states.end() && state->second.is_window_dc)
+            {
+                if (const auto* win = c.proc.windows.get(state->second.target_window))
+                {
+                    origin = c.proc.window_screen_origin(*win);
+                    origin.x += win->client_x_offset();
+                    origin.y += win->client_y_offset();
+                }
+            }
+
+            return c.win_emu.memory.try_write_memory(point, &origin, sizeof(origin)) ? TRUE : FALSE;
+        }
+
         BOOL handle_NtGdiSetBrushOrg(const syscall_context& c, const hdc dc, const int /*x*/, const int /*y*/, const emulator_pointer prev)
         {
             if (dc == 0)
