@@ -423,6 +423,12 @@ namespace sogen::kvm
         // x87 + SSE + AVX state. uint32_t keeps it 4-byte aligned for the ioctl copy.
         using xsave_area = std::array<uint32_t, 1024>;
 
+        // Every exception reaches its stub through IST1, so all threads share one exception stack page. A thread
+        // stopped between the exception delivery and the stub's HLT exit, or inside the IRETQ trampoline, resumes
+        // from the frame on that page; another thread's exception would overwrite it in the meantime. The top of
+        // the page (frame, error code and the trampoline's push) is therefore part of a thread's registers.
+        constexpr size_t exception_stack_snapshot_size = 128;
+
         struct register_snapshot
         {
             kvm_regs regs{};
@@ -431,7 +437,11 @@ namespace sogen::kvm
             uint64_t lstar{};
             uint64_t star{};
             uint64_t sfmask{};
+            std::array<std::byte, exception_stack_snapshot_size> exception_stack{};
         };
+
+        // Snapshots written before the exception stack was part of them (serialized states) end here.
+        constexpr size_t register_snapshot_size_without_exception_stack = offsetof(register_snapshot, exception_stack);
 
         kvm_segment make_segment(uint16_t selector, bool is_code, bool is_user);
         register_mapping map_register(x86_register reg);
@@ -981,6 +991,11 @@ namespace sogen::kvm
                 snapshot.star = this->get_msr(MSR_STAR);
                 snapshot.lstar = this->get_msr(MSR_LSTAR);
                 snapshot.sfmask = this->get_msr(MSR_SYSCALL_MASK);
+                if (this->exception_stack_page_ != 0)
+                {
+                    (void)this->try_read_memory(this->exception_stack_snapshot_address(), snapshot.exception_stack.data(),
+                                                snapshot.exception_stack.size());
+                }
 
                 std::vector<std::byte> bytes(sizeof(snapshot));
                 std::memcpy(bytes.data(), &snapshot, sizeof(snapshot));
@@ -989,13 +1004,20 @@ namespace sogen::kvm
 
             void restore_registers(const std::vector<std::byte>& register_data) override
             {
-                if (register_data.size() != sizeof(register_snapshot))
+                const bool has_exception_stack = register_data.size() == sizeof(register_snapshot);
+                if (!has_exception_stack && register_data.size() != register_snapshot_size_without_exception_stack)
                 {
                     throw std::runtime_error("Unexpected KVM register snapshot size");
                 }
 
                 register_snapshot snapshot{};
-                std::memcpy(&snapshot, register_data.data(), sizeof(snapshot));
+                std::memcpy(&snapshot, register_data.data(), register_data.size());
+                if (has_exception_stack && this->exception_stack_page_ != 0)
+                {
+                    // Not write_memory: this is the thread's own state coming back, not a guest write to report.
+                    (void)detail::access_memory(this->mapped_pages_, this->exception_stack_snapshot_address(), snapshot.exception_stack.data(),
+                                                snapshot.exception_stack.size(), true);
+                }
                 this->set_regs(snapshot.regs);
                 this->set_sregs(snapshot.sregs);
                 this->set_xsave(snapshot.xsave);
@@ -1007,6 +1029,11 @@ namespace sogen::kvm
             bool has_violation() const override
             {
                 return false;
+            }
+
+            uint64_t exception_stack_snapshot_address() const
+            {
+                return this->exception_stack_page_ + page_size - exception_stack_snapshot_size;
             }
 
             bool supports_instruction_counting() const override
