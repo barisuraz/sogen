@@ -89,7 +89,10 @@ namespace sogen
 
         static const std::map<std::u16string_view, device_factory> registry = {
             // Dummy
-            {u"RasAcd"sv, create_dummy_device},
+            // Remote Access auto-dial driver. rasadhlp (a Winsock name-space provider) sends it IOCTL_ACD_CONNECT_ADDRESS
+            // after a name lookup and reads the answer; succeeding with no data let ws2_32 size a heap block from an
+            // unset field (up to 4 GB). With a clean error rasadhlp goes on without auto-dial.
+            {u"RasAcd"sv, create_unsupported_io_device},
             {u"PcwDrv"sv, create_dummy_device},
             {u"DeviceApi\\CMApi"sv, create_device_api_device},
             {u"DeviceApi\\CMNotify"sv, create_dummy_device},
