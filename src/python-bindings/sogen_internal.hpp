@@ -298,7 +298,7 @@ namespace sogen::py
     };
 
     // Set by create_application(child_processes="record"); returns nullptr for the default "none".
-    std::unique_ptr<recording_process_manager> make_process_recorder(const nb::kwargs& kwargs);
+    std::unique_ptr<recording_process_manager> make_process_recorder(const nb::kwargs& kwargs, std::shared_ptr<std::vector<std::filesystem::path>> reg_files = {});
 
     struct sogen_windows_emulator
     {
@@ -307,9 +307,11 @@ namespace sogen::py
         std::unique_ptr<windows_emulator> emu{};
         std::shared_ptr<callback_registry> callbacks{};
         std::shared_ptr<hook_registry> hooks{};
+        std::shared_ptr<std::vector<std::filesystem::path>> imported_reg_files = std::make_shared<std::vector<std::filesystem::path>>();
 
         explicit sogen_windows_emulator(std::unique_ptr<windows_emulator> emulator,
-                                        std::unique_ptr<recording_process_manager> recorder = {});
+                                        std::unique_ptr<recording_process_manager> recorder = {},
+                                        std::shared_ptr<std::vector<std::filesystem::path>> reg_files = {});
 
         ~sogen_windows_emulator();
 

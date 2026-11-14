@@ -1,6 +1,7 @@
 #include <nanobind/nanobind.h>
 
 #include "sogen_internal.hpp"
+#include <ranges>
 #include <windows_emulator.hpp>
 #include <registry/registry_file.hpp>
 
@@ -245,10 +246,24 @@ namespace sogen::py
                              }
 
                              nb::list result{};
-                             for (const auto& entry : self.process_recorder->entries())
+                             const auto entries = self.process_recorder->entries();
+                             for (size_t i = 0; i < entries.size(); ++i)
                              {
+                                 const auto& entry = entries[i];
                                  const auto& request = entry.request;
+                                 const auto kinds = entry.injection_kinds();
+                                 nb::list ranges{};
+                                 for (const auto& range : entry.written_ranges)
+                                 {
+                                     nb::dict rdict{};
+                                     rdict["address"] = range.address;
+                                     rdict["size"] = range.size;
+                                     rdict["kind"] = range.kind;
+                                     ranges.append(rdict);
+                                 }
+
                                  nb::dict item{};
+                                 item["index"] = i;
                                  item["application"] = request.application;
                                  item["command_line"] = request.command_line;
                                  item["argument0"] = request.argument0;
@@ -271,6 +286,16 @@ namespace sogen::py
                                  item["memory_bytes_written"] = entry.bytes_written;
                                  item["terminated_with"] =
                                      entry.terminated_with ? nb::object(nb::int_(*entry.terminated_with)) : nb::none();
+                                 item["staged"] = entry.staged;
+                                 item["stage_error"] = entry.stage_error.empty() ? nb::none() : nb::cast(entry.stage_error);
+                                 item["injected"] = !kinds.empty();
+                                 item["injection_kinds"] = kinds;
+                                 item["context_sets"] = entry.context_sets;
+                                 item["remote_threads"] = entry.remote_threads;
+                                 item["apcs_queued"] = entry.apcs_queued;
+                                 item["mapped_views"] = entry.mapped_views;
+                                 item["unmapped_views"] = entry.unmapped_views;
+                                 item["written_ranges"] = ranges;
                                  result.append(item);
                              }
 
@@ -321,8 +346,62 @@ namespace sogen::py
                 "import_registry_file",
                 [](const sogen_windows_emulator& self, const std::filesystem::path& file) {
                     import_registry_file(self.native().registry, file);
+                    if (self.imported_reg_files)
+                    {
+                        self.imported_reg_files->push_back(file);
+                    }
                 },
                 nb::arg("path"))
+            .def(
+                "read_child_memory",
+                [](const sogen_windows_emulator& self, const size_t index, const uint64_t address, const size_t size) {
+                    if (!self.process_recorder)
+                    {
+                        throw std::runtime_error("child process recording is not enabled");
+                    }
+                    const auto res = self.process_recorder->read_child_memory(index, address, size);
+                    if (!res)
+                    {
+                        if (res.error == process_error::invalid_process)
+                        {
+                            throw nb::index_error("child process index out of range");
+                        }
+                        throw std::runtime_error("failed to read child process memory");
+                    }
+                    return nb::bytes(res.data.data(), res.data.size());
+                },
+                nb::arg("index"), nb::arg("address"), nb::arg("size"))
+            .def(
+                "take_staged_process",
+                [](const sogen_windows_emulator& self, const size_t index) -> nb::object {
+                    if (!self.process_recorder)
+                    {
+                        return nb::none();
+                    }
+                    auto taken = self.process_recorder->take_staged_emulator(index);
+                    if (!taken)
+                    {
+                        return nb::none();
+                    }
+                    auto child_reg_files = self.imported_reg_files
+                                               ? std::make_shared<std::vector<std::filesystem::path>>(*self.imported_reg_files)
+                                               : std::make_shared<std::vector<std::filesystem::path>>();
+                    return nb::cast(
+                        sogen_windows_emulator(std::move(taken->emulator), std::move(taken->recorder), std::move(child_reg_files)));
+                },
+                nb::arg("index"))
+            .def_prop_ro(
+                "loaded_modules",
+                [](const sogen_windows_emulator& self) {
+                    std::vector<mapped_module> mods{};
+                    const auto& table = self.native().mod_manager.modules();
+                    mods.reserve(table.size());
+                    for (const auto& mod : table | std::views::values)
+                    {
+                        mods.push_back(mod);
+                    }
+                    return mods;
+                })
             .def("get_host_port", &sogen_windows_emulator::get_host_port)
             .def("get_emulator_port", &sogen_windows_emulator::get_emulator_port)
             .def("map_port", &sogen_windows_emulator::map_port);
@@ -340,15 +419,17 @@ namespace sogen::py
             return sogen_windows_emulator(create_empty_emulator(kwargs));
         });
         m.def("create_application", [](nb::object application, nb::kwargs kwargs) { // NOLINT(performance-unnecessary-value-param)
-            auto recorder = make_process_recorder(kwargs);
+            auto reg_files = std::make_shared<std::vector<std::filesystem::path>>();
+            auto recorder = make_process_recorder(kwargs, reg_files);
             auto emulator = create_application_emulator(application, nb::none(), kwargs, recorder.get());
-            return sogen_windows_emulator(std::move(emulator), std::move(recorder));
+            return sogen_windows_emulator(std::move(emulator), std::move(recorder), std::move(reg_files));
         });
         m.def("create_application",
               [](nb::object application, nb::object application_args, nb::kwargs kwargs) { // NOLINT(performance-unnecessary-value-param)
-                  auto recorder = make_process_recorder(kwargs);
+                  auto reg_files = std::make_shared<std::vector<std::filesystem::path>>();
+                  auto recorder = make_process_recorder(kwargs, reg_files);
                   auto emulator = create_application_emulator(application, application_args, kwargs, recorder.get());
-                  return sogen_windows_emulator(std::move(emulator), std::move(recorder));
+                  return sogen_windows_emulator(std::move(emulator), std::move(recorder), std::move(reg_files));
               });
     }
 

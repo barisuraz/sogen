@@ -1,4 +1,7 @@
 #include "sogen_internal.hpp"
+#include <emulator_process_target.hpp>
+#include <managed_process_start.hpp>
+#include <registry/registry_file.hpp>
 #include <windows_emulator.hpp>
 
 namespace sogen::py
@@ -403,6 +406,75 @@ namespace sogen::py
             std::unique_ptr<network::dns_lookup> fallback_;
         };
 
+        struct gil_safe_py_object
+        {
+            nb::object obj = nb::none();
+
+            gil_safe_py_object() = default;
+
+            explicit gil_safe_py_object(nb::object value)
+                : obj(std::move(value))
+            {
+            }
+
+            gil_safe_py_object(const gil_safe_py_object& other)
+            {
+                if (Py_IsInitialized())
+                {
+                    nb::gil_scoped_acquire gil{};
+                    this->obj = other.obj;
+                }
+            }
+
+            gil_safe_py_object(gil_safe_py_object&& other) noexcept = default;
+
+            gil_safe_py_object& operator=(const gil_safe_py_object& other)
+            {
+                if (this != &other && Py_IsInitialized())
+                {
+                    nb::gil_scoped_acquire gil{};
+                    this->obj = other.obj;
+                }
+                return *this;
+            }
+
+            gil_safe_py_object& operator=(gil_safe_py_object&& other) noexcept = default;
+
+            ~gil_safe_py_object()
+            {
+                if (Py_IsInitialized())
+                {
+                    nb::gil_scoped_acquire gil{};
+                    this->obj.reset();
+                }
+                else
+                {
+                    (void)this->obj.release();
+                }
+            }
+
+            bool has_value() const
+            {
+                return Py_IsInitialized() && !this->obj.is_none();
+            }
+
+            nb::object clone_with_gil() const
+            {
+                nb::gil_scoped_acquire gil{};
+                return this->obj;
+            }
+        };
+
+        std::unique_ptr<guest_machine> create_machine_from_params(const PEMachineType machine, const bool has_backend,
+                                                                  const backend_type backend)
+        {
+            if (machine == PEMachineType::ARM64 && !has_backend)
+            {
+                return create_emulator_for_machine(get_machine_type(machine));
+            }
+            return create_emulator_for_machine(get_machine_type(machine), backend);
+        }
+
         emulator_interfaces make_emulator_interfaces(const nb::kwargs& kwargs, const network::network_mode network_mode,
                                                      process_manager* processes = nullptr)
         {
@@ -421,7 +493,142 @@ namespace sogen::py
         }
     }
 
-    std::unique_ptr<recording_process_manager> make_process_recorder(const nb::kwargs& kwargs)
+    staged_child::~staged_child() = default;
+    staged_child::staged_child(staged_child&&) noexcept = default;
+    staged_child& staged_child::operator=(staged_child&&) noexcept = default;
+
+    std::optional<staged_emulator_handle> recording_process_manager::take_staged_emulator(const size_t index)
+    {
+        std::unique_ptr<staged_child> taken_child{};
+        uint32_t main_tid = 0;
+        uint64_t remote_threads = 0;
+        uint64_t context_sets = 0;
+        uint64_t apcs_queued = 0;
+        uint64_t unmapped_views = 0;
+        {
+            const std::scoped_lock lock{this->mutex_};
+            if (index >= this->entries_.size() || !this->entries_[index].child || !this->entries_[index].child->emulator)
+            {
+                return std::nullopt;
+            }
+            auto& entry = this->entries_[index];
+            main_tid = entry.thread_id;
+            remote_threads = entry.remote_threads;
+            context_sets = entry.context_sets;
+            apcs_queued = entry.apcs_queued;
+            unmapped_views = entry.unmapped_views;
+            taken_child = std::move(entry.child);
+        }
+
+        // Destroy the remote target first: it holds a reference to the child windows_emulator.
+        taken_child->target.reset();
+
+        auto& emu = *taken_child->emulator;
+        auto& vcpu = emu.vcpu(0);
+
+        emulator_thread* t0 = nullptr;
+        for (auto& thread : emu.process.threads | std::views::values)
+        {
+            if (thread.id == main_tid)
+            {
+                t0 = &thread;
+                break;
+            }
+        }
+
+        const bool intact_remote_thread =
+            remote_threads > 0 && context_sets == 0 && apcs_queued == 0 && unmapped_views == 0;
+        if (intact_remote_thread && t0 != nullptr)
+        {
+            if (!emu.process.is_wow64_process)
+            {
+                if (const auto* ntdll = emu.mod_manager.find_by_name("ntdll.dll"))
+                {
+                    if (const auto exit_fn = ntdll->find_export("RtlExitUserThread"))
+                    {
+                        t0->start_address = exit_fn;
+                        t0->argument = 0;
+                        t0->setup_done = false;
+                        t0->setup_if_necessary(vcpu.cpu, emu.process);
+                        t0->save(vcpu.cpu);
+                        t0->suspended = 0;
+                    }
+                }
+            }
+            else if (emu.process.rtl_user_thread_start32)
+            {
+                if (const auto* ntdll32 = emu.mod_manager.find_by_address(*emu.process.rtl_user_thread_start32))
+                {
+                    if (const auto exit_fn32 = ntdll32->find_export("RtlExitUserThread"))
+                    {
+                        t0->start_address = exit_fn32;
+                        t0->argument = 0;
+                        if (t0->wow64_cpu_reserved)
+                        {
+                            t0->wow64_cpu_reserved->access([&](WOW64_CPURESERVED& c) {
+                                c.Context.Eax = static_cast<uint32_t>(exit_fn32);
+                                c.Context.Ebx = 0;
+                            });
+                        }
+                        t0->setup_done = false;
+                        t0->setup_if_necessary(vcpu.cpu, emu.process);
+                        t0->save(vcpu.cpu);
+                        t0->suspended = 0;
+                    }
+                }
+            }
+        }
+
+        bool any_runnable = false;
+        for (const auto& thread : emu.process.threads | std::views::values)
+        {
+            if (!thread.is_terminated() && thread.suspended == 0)
+            {
+                any_runnable = true;
+                break;
+            }
+        }
+        if (!any_runnable && t0 != nullptr)
+        {
+            t0->suspended = 0;
+        }
+
+        emulator_thread* chosen = nullptr;
+        for (auto& thread : emu.process.threads | std::views::values)
+        {
+            if (!thread.is_terminated() && thread.suspended == 0)
+            {
+                chosen = &thread;
+                break;
+            }
+        }
+        if (chosen == nullptr)
+        {
+            chosen = t0;
+        }
+        if (chosen != nullptr)
+        {
+            vcpu.set_active_thread(chosen);
+            if (!chosen->setup_done)
+            {
+                chosen->setup_if_necessary(vcpu.cpu, emu.process);
+            }
+            else
+            {
+                chosen->restore(vcpu.cpu, emu.process.gdt_base);
+            }
+            vcpu.active_thread_saved = false;
+            vcpu.switch_thread = false;
+        }
+
+        return staged_emulator_handle{
+            .recorder = std::move(taken_child->recorder),
+            .emulator = std::move(taken_child->emulator),
+        };
+    }
+
+    std::unique_ptr<recording_process_manager> make_process_recorder(const nb::kwargs& kwargs,
+                                                                     std::shared_ptr<std::vector<std::filesystem::path>> reg_files)
     {
         const auto mode = get_kwarg<std::string>(kwargs, "child_processes", "none");
         if (mode == "none")
@@ -434,7 +641,103 @@ namespace sogen::py
             throw std::invalid_argument(R"(child_processes must be "none" or "record", not ")" + mode + "\"");
         }
 
-        return std::make_unique<recording_process_manager>(get_kwarg<uint32_t>(kwargs, "child_exit_code", 0));
+        const auto exit_code = get_kwarg<uint32_t>(kwargs, "child_exit_code", 0);
+        const auto settings = make_emulator_settings(kwargs);
+        const bool has_backend = kwargs.contains("backend");
+        const auto backend = has_backend ? get_backend_type(kwargs) : backend_type::unicorn;
+
+        std::shared_ptr<gil_safe_py_object> dns_cb{};
+        if (kwargs.contains("dns_resolver") && !kwargs["dns_resolver"].is_none())
+        {
+            dns_cb = std::make_shared<gil_safe_py_object>(nb::object(kwargs["dns_resolver"]));
+        }
+
+        constexpr uint32_t max_staging_depth = 3;
+        auto factory_state = std::make_shared<child_factory>();
+        *factory_state = [exit_code, settings, has_backend, backend, reg_files = std::move(reg_files), dns_cb = std::move(dns_cb),
+                          weak_self = std::weak_ptr<child_factory>(factory_state)](const process_create_request& req,
+                                                                                    const uint32_t depth, std::string& error) -> staged_child {
+            if (depth > max_staging_depth)
+            {
+                error = "child staging depth limit exceeded";
+                return {};
+            }
+
+            try
+            {
+                application_settings app_settings{};
+                app_settings.application = windows_path(u8_to_u16(req.application));
+                apply_managed_request(app_settings, req);
+
+                child_factory nested_factory{};
+                if (depth < max_staging_depth)
+                {
+                    if (const auto locked = weak_self.lock())
+                    {
+                        nested_factory = *locked;
+                    }
+                }
+
+                auto child_recorder = std::make_unique<recording_process_manager>(exit_code, std::move(nested_factory), depth);
+
+                emulator_interfaces interfaces{};
+                interfaces.processes = child_recorder.get();
+                if (dns_cb && dns_cb->has_value())
+                {
+                    nb::gil_scoped_acquire gil{};
+                    interfaces.dns_lookup =
+                        std::make_unique<python_dns_lookup>(dns_cb->clone_with_gil(), network::create_dns_lookup(settings.network));
+                }
+
+                const auto arch = get_application_machine(settings, app_settings);
+                auto machine = create_machine_from_params(arch, has_backend, backend);
+                auto child_emu = std::make_unique<windows_emulator>(std::move(machine), std::move(app_settings), settings,
+                                                                    emulator_callbacks{}, std::move(interfaces));
+
+                if (!req.registry_state.empty())
+                {
+                    utils::buffer_deserializer state{req.registry_state};
+                    child_emu->registry.deserialize_runtime_state(state);
+                }
+                else if (reg_files)
+                {
+                    for (const auto& reg_file : *reg_files)
+                    {
+                        import_registry_file(child_emu->registry, reg_file);
+                    }
+                }
+
+                child_emu->setup_process_if_necessary();
+                child_emu->process.parent_process_id = req.parent_process_id;
+
+                uint32_t init_tid = req.thread_id;
+                auto& vcpu = child_emu->vcpu(0);
+                if (auto* t0 = vcpu.active_thread)
+                {
+                    init_tid = t0->id;
+                    t0->suspended = 1;
+                    t0->save(vcpu.cpu);
+                    // Detach while staged so access_thread_context reads/updates T0's initial CONTEXT64 on stack.
+                    vcpu.set_active_thread(nullptr);
+                    vcpu.switch_thread = true;
+                }
+
+                auto target = std::make_unique<emulator_process_target>(*child_emu);
+                staged_child staged{};
+                staged.recorder = std::move(child_recorder);
+                staged.emulator = std::move(child_emu);
+                staged.target = std::move(target);
+                staged.initial_thread_id = init_tid;
+                return staged;
+            }
+            catch (const std::exception& e)
+            {
+                error = e.what();
+                return {};
+            }
+        };
+
+        return std::make_unique<recording_process_manager>(exit_code, *factory_state, 0);
     }
 
     std::unique_ptr<windows_emulator> create_empty_emulator(const nb::kwargs& kwargs)

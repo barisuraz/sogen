@@ -6,31 +6,79 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <string>
+#include <string_view>
 #include <vector>
+
+namespace sogen
+{
+    class windows_emulator;
+}
 
 namespace sogen::py
 {
-    // A process manager that records every process the guest starts and never runs it, in the emulator or on the host.
-    // The start succeeds with a process id, a thread id and handles. The started process counts as exited with a fixed
-    // exit code once its first thread was resumed, or with the given code once it was terminated; until then it is
-    // running, as a process created suspended is.
-    //
-    // kernelbase writes its own start-up data into every new process (CreateProcess allocates a page in the child and
-    // fails when that fails), so memory requests are answered from a small scratch store: allocations get addresses,
-    // writes are kept (at most scratch_page_limit pages per process, the rest is accepted and dropped), reads return
-    // what was written or zeros. It is not the child's memory: nothing there ever runs. The requests are counted.
-    // Debug, thread-context and memory-query requests fail as unavailable.
+    class recording_process_manager;
+
+    struct staged_emulator_handle
+    {
+        std::unique_ptr<recording_process_manager> recorder{};
+        std::unique_ptr<windows_emulator> emulator{};
+    };
+
+    struct staged_child
+    {
+        std::unique_ptr<recording_process_manager> recorder{};
+        std::unique_ptr<windows_emulator> emulator{};
+        std::unique_ptr<managed_process_target> target{};
+        uint32_t initial_thread_id{};
+
+        staged_child() = default;
+        ~staged_child();
+        staged_child(staged_child&&) noexcept;
+        staged_child& operator=(staged_child&&) noexcept;
+        staged_child(const staged_child&) = delete;
+        staged_child& operator=(const staged_child&) = delete;
+    };
+
+    using child_factory = std::function<staged_child(const process_create_request&, uint32_t depth, std::string& error)>;
+
+    // A process manager that records every process the guest starts and, when configured with a child_factory,
+    // stages live child windows_emulator instances so cross-process writes, section views, contexts, remote threads,
+    // and APCs mutate real child process state ready for inspection and optional execution.
     class recording_process_manager final : public process_manager
     {
       public:
         static constexpr uint64_t page_size = 0x1000;
         static constexpr uint64_t scratch_base = 0x10000000;
-        static constexpr size_t scratch_page_limit = 256;
+        static constexpr size_t scratch_page_limit = 8192;
+        static constexpr size_t max_staged_processes = 4;
+        static constexpr size_t written_range_limit = 4096;
         // Starts kept; a guest that keeps starting processes gets STATUS_INSUFFICIENT_RESOURCES after that.
         static constexpr size_t entry_limit = 1024;
+
+        struct written_range
+        {
+            uint64_t address{};
+            uint64_t size{};
+            std::string kind{};
+        };
+
+        struct tracked_allocation
+        {
+            uint64_t base{};
+            uint64_t size{};
+            memory_permission initial_perm{memory_permission::read_write};
+            memory_permission current_perm{memory_permission::read_write};
+            uint32_t type{0x20000}; // MEM_PRIVATE (0x20000) or MEM_MAPPED (0x40000)
+            bool peb_linked{false};
+        };
 
         struct entry
         {
@@ -47,10 +95,59 @@ namespace sogen::py
             uint64_t bytes_dropped{};
             uint64_t next_allocation{scratch_base};
             std::map<uint64_t, std::array<uint8_t, page_size>> pages{};
+
+            std::vector<written_range> written_ranges{};
+            std::vector<tracked_allocation> tracked_allocations{};
+            uint64_t context_sets{};
+            uint64_t remote_threads{};
+            uint64_t apcs_queued{};
+            uint64_t mapped_views{};
+            uint64_t unmapped_views{};
+            bool staged{};
+            std::string stage_error{};
+            uint64_t native_env{};
+            uint64_t compat_env{};
+            uint64_t native_params{};
+            uint64_t compat_params{};
+            std::unique_ptr<staged_child> child{};
+
+            std::vector<std::string> injection_kinds() const
+            {
+                std::vector<std::string> kinds{};
+                const bool has_foreign_write = std::ranges::any_of(
+                    this->written_ranges, [](const written_range& r) { return r.kind == "foreign_write"; });
+                if (has_foreign_write)
+                {
+                    kinds.emplace_back("foreign_write");
+                }
+                if (this->mapped_views > 0)
+                {
+                    kinds.emplace_back("section_map");
+                }
+                if (this->unmapped_views > 0)
+                {
+                    kinds.emplace_back("image_unmap");
+                }
+                if (this->context_sets > 0)
+                {
+                    kinds.emplace_back("thread_context");
+                }
+                if (this->remote_threads > 0)
+                {
+                    kinds.emplace_back("remote_thread");
+                }
+                if (this->apcs_queued > 0)
+                {
+                    kinds.emplace_back("apc_queue");
+                }
+                return kinds;
+            }
         };
 
-        explicit recording_process_manager(const uint32_t exit_code)
-            : exit_code_(exit_code)
+        explicit recording_process_manager(const uint32_t exit_code, child_factory factory = {}, const uint32_t depth = 0)
+            : exit_code_(exit_code),
+              factory_(std::move(factory)),
+              depth_(depth)
         {
         }
 
@@ -66,7 +163,7 @@ namespace sogen::py
             return this->refused_;
         }
 
-        // The entries without their scratch pages.
+        // The entries without their scratch pages or live child emulators.
         std::vector<entry> entries() const
         {
             const std::scoped_lock lock{this->mutex_};
@@ -86,21 +183,57 @@ namespace sogen::py
                 copy.memory_writes = recorded.memory_writes;
                 copy.bytes_written = recorded.bytes_written;
                 copy.bytes_dropped = recorded.bytes_dropped;
+                copy.written_ranges = recorded.written_ranges;
+                copy.context_sets = recorded.context_sets;
+                copy.remote_threads = recorded.remote_threads;
+                copy.apcs_queued = recorded.apcs_queued;
+                copy.mapped_views = recorded.mapped_views;
+                copy.unmapped_views = recorded.unmapped_views;
+                copy.staged = recorded.staged;
+                copy.stage_error = recorded.stage_error;
+                copy.native_env = recorded.native_env;
+                copy.compat_env = recorded.compat_env;
+                copy.native_params = recorded.native_params;
+                copy.compat_params = recorded.compat_params;
             }
             return result;
         }
 
-        process_create_result create_process(process_create_request request) override
+        process_memory_read_result read_child_memory(const size_t index, const uint64_t address, const size_t size) const
         {
             const std::scoped_lock lock{this->mutex_};
+            if (index >= this->entries_.size())
+            {
+                return {.error = process_error::invalid_process};
+            }
+            return read_entry_memory(this->entries_[index], address, size);
+        }
+
+        std::optional<staged_emulator_handle> take_staged_emulator(size_t index);
+
+        process_create_result create_process(process_create_request request) override
+        {
+            std::unique_lock lock{this->mutex_};
             if (this->entries_.size() >= entry_limit)
             {
                 ++this->refused_;
                 return {.error = process_error::resource_limit};
             }
 
+            const auto index = this->entries_.size();
             // Process and thread ids share one counter on Windows and are multiples of 4.
-            const auto process_id = first_child_id + static_cast<uint32_t>(this->entries_.size()) * 8;
+            const auto process_id = first_child_id + static_cast<uint32_t>(index) * 8;
+            const auto thread_id = process_id + 4;
+
+            const bool try_stage = static_cast<bool>(this->factory_) && this->staged_count_ < max_staged_processes;
+            std::optional<process_create_request> factory_request{};
+            if (try_stage)
+            {
+                factory_request = request;
+                factory_request->process_id = process_id;
+                factory_request->thread_id = thread_id;
+                ++this->staged_count_;
+            }
 
             entry recorded{};
             recorded.request = std::move(request);
@@ -109,16 +242,54 @@ namespace sogen::py
             recorded.request.inherited_pipes.clear();
             recorded.request.environment.clear();
             recorded.process_id = process_id;
-            recorded.thread_id = process_id + 4;
+            recorded.thread_id = thread_id;
             recorded.suspend_count = 1;
             recorded.wall_time =
                 std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
             this->entries_.push_back(std::move(recorded));
 
+            if (try_stage)
+            {
+                auto factory = this->factory_;
+                const auto next_depth = this->depth_ + 1;
+                lock.unlock();
+                std::string error{};
+                staged_child staged = factory(*factory_request, next_depth, error);
+                lock.lock();
+
+                auto& slot = this->entries_[index];
+                if (staged.emulator && staged.target)
+                {
+                    slot.staged = true;
+                    slot.native_env = staged.target->native_environment();
+                    slot.compat_env = staged.target->compatibility_environment();
+                    slot.native_params = staged.target->native_parameters();
+                    slot.compat_params = staged.target->compatibility_parameters();
+                    if (staged.initial_thread_id != 0)
+                    {
+                        slot.thread_id = staged.initial_thread_id;
+                    }
+                    slot.child = std::make_unique<staged_child>(std::move(staged));
+                }
+                else
+                {
+                    if (this->staged_count_ > 0)
+                    {
+                        --this->staged_count_;
+                    }
+                    slot.stage_error = std::move(error);
+                }
+            }
+
+            const auto& slot = this->entries_[index];
             return {
-                .process = managed_process{this->entries_.size()},
-                .process_id = process_id,
-                .thread_id = process_id + 4,
+                .process = managed_process{index + 1},
+                .process_id = slot.process_id,
+                .thread_id = slot.thread_id,
+                .native_environment = slot.native_env,
+                .compatibility_environment = slot.compat_env,
+                .native_parameters = slot.native_params,
+                .compatibility_parameters = slot.compat_params,
             };
         }
 
@@ -129,6 +300,15 @@ namespace sogen::py
             if (!recorded)
             {
                 return process_error::invalid_process;
+            }
+
+            if (recorded->child && recorded->child->target)
+            {
+                while (recorded->suspend_count > 0)
+                {
+                    (void)recorded->child->target->suspend_thread(recorded->thread_id, true);
+                    --recorded->suspend_count;
+                }
             }
 
             recorded->resumed = true;
@@ -175,13 +355,37 @@ namespace sogen::py
             return {};
         }
 
-        process_suspend_result suspend_thread(const managed_process process, const uint32_t /*thread_id*/, const bool resume) override
+        process_suspend_result suspend_thread(const managed_process process, const uint32_t thread_id, const bool resume) override
         {
             const std::scoped_lock lock{this->mutex_};
             auto* recorded = this->find(process);
             if (!recorded)
             {
                 return {.error = process_error::invalid_process};
+            }
+
+            if (recorded->child && recorded->child->target)
+            {
+                const auto res = recorded->child->target->suspend_thread(thread_id, resume);
+                if (!res)
+                {
+                    return res;
+                }
+                if (thread_id == recorded->thread_id)
+                {
+                    if (resume)
+                    {
+                        if (recorded->suspend_count > 0 && --recorded->suspend_count == 0)
+                        {
+                            recorded->resumed = true;
+                        }
+                    }
+                    else if (!recorded->resumed)
+                    {
+                        ++recorded->suspend_count;
+                    }
+                }
+                return res;
             }
 
             const auto previous = recorded->suspend_count;
@@ -201,13 +405,24 @@ namespace sogen::py
         }
 
         process_memory_result allocate_memory(const managed_process process, const uint64_t address, const uint64_t size,
-                                              const memory_permission permission, bool /*reserve*/, bool /*commit*/) override
+                                              const memory_permission permission, const bool reserve, const bool commit) override
         {
             const std::scoped_lock lock{this->mutex_};
             auto* recorded = this->find(process);
             if (!recorded)
             {
                 return {.error = process_error::invalid_process};
+            }
+
+            if (recorded->child && recorded->child->target)
+            {
+                const auto res = recorded->child->target->allocate_memory(address, size, permission, reserve, commit);
+                if (res)
+                {
+                    ++recorded->allocations;
+                    record_allocation(*recorded, res.address, res.size, permission, 0x20000);
+                }
+                return res;
             }
 
             const auto length = align_up(std::max<uint64_t>(size, 1));
@@ -219,26 +434,57 @@ namespace sogen::py
             }
 
             ++recorded->allocations;
+            record_allocation(*recorded, base, length, permission, 0x20000);
             return {.address = base, .size = length, .permission = permission};
         }
 
-        process_error free_memory(const managed_process process, uint64_t /*address*/, uint64_t /*size*/, bool /*release*/) override
+        process_error free_memory(const managed_process process, const uint64_t address, const uint64_t size, const bool release) override
         {
             const std::scoped_lock lock{this->mutex_};
-            return this->find(process) ? process_error::none : process_error::invalid_process;
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return process_error::invalid_process;
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                const auto err = recorded->child->target->free_memory(address, size, release);
+                if (err == process_error::none && release)
+                {
+                    erase_tracked_allocation(*recorded, address, size);
+                }
+                return err;
+            }
+            if (release)
+            {
+                erase_tracked_allocation(*recorded, address, size);
+            }
+            return process_error::none;
         }
 
         process_memory_result protect_memory(const managed_process process, const uint64_t address, const uint64_t size,
-                                             memory_permission /*permission*/) override
+                                             const memory_permission permission) override
         {
             const std::scoped_lock lock{this->mutex_};
-            if (!this->find(process))
+            auto* recorded = this->find(process);
+            if (!recorded)
             {
                 return {.error = process_error::invalid_process};
             }
 
-            // The previous protection is not known; read-write is what kernelbase's own allocations have.
-            return {.address = address & ~(page_size - 1), .size = align_up(size), .permission = memory_permission::read_write};
+            if (recorded->child && recorded->child->target)
+            {
+                const auto res = recorded->child->target->protect_memory(address, size, permission);
+                if (res)
+                {
+                    (void)update_tracked_protection(*recorded, res.address ? res.address : address,
+                                                    res.size ? res.size : size, permission);
+                }
+                return res;
+            }
+
+            const auto old_perm = update_tracked_protection(*recorded, address, size, permission);
+            return {.address = address & ~(page_size - 1), .size = align_up(size), .permission = old_perm};
         }
 
         process_memory_read_result read_memory(const managed_process process, const uint64_t address, const uint64_t size) const override
@@ -249,30 +495,7 @@ namespace sogen::py
             {
                 return {.error = process_error::invalid_process};
             }
-
-            constexpr uint64_t read_limit = 16ULL << 20;
-            if (size > read_limit)
-            {
-                return {.error = process_error::resource_limit};
-            }
-
-            process_memory_read_result result{};
-            result.data.assign(static_cast<size_t>(size), 0);
-            for (uint64_t offset = 0; offset < size;)
-            {
-                const auto current = address + offset;
-                const auto page = current & ~(page_size - 1);
-                const auto in_page = current - page;
-                const auto chunk = std::min(size - offset, page_size - in_page);
-                if (const auto it = recorded->pages.find(page); it != recorded->pages.end())
-                {
-                    std::copy_n(it->second.begin() + static_cast<ptrdiff_t>(in_page), chunk,
-                                result.data.begin() + static_cast<ptrdiff_t>(offset));
-                }
-                offset += chunk;
-            }
-
-            return result;
+            return read_entry_memory(*recorded, address, size);
         }
 
         process_memory_result write_memory(const managed_process process, const uint64_t address,
@@ -285,32 +508,276 @@ namespace sogen::py
                 return {.error = process_error::invalid_process};
             }
 
-            ++recorded->memory_writes;
-            recorded->bytes_written += data.size();
-            for (uint64_t offset = 0; offset < data.size();)
+            if (recorded->child && recorded->child->target)
             {
-                const auto current = address + offset;
-                const auto page = current & ~(page_size - 1);
-                const auto in_page = current - page;
-                const auto chunk = std::min<uint64_t>(data.size() - offset, page_size - in_page);
-                auto it = recorded->pages.find(page);
-                if (it == recorded->pages.end() && recorded->pages.size() < scratch_page_limit)
+                const auto res = recorded->child->target->write_memory(address, data);
+                if (!res)
                 {
-                    it = recorded->pages.emplace(page, std::array<uint8_t, page_size>{}).first;
+                    return res;
                 }
-
-                if (it != recorded->pages.end())
-                {
-                    std::copy_n(data.begin() + static_cast<ptrdiff_t>(offset), chunk, it->second.begin() + static_cast<ptrdiff_t>(in_page));
-                }
-                else
-                {
-                    recorded->bytes_dropped += chunk;
-                }
-                offset += chunk;
+                ++recorded->memory_writes;
+                recorded->bytes_written += data.size();
+                const auto kind = classify_write(*recorded, address, data.size());
+                record_range(recorded->written_ranges, address, data.size(), kind);
+                link_peb_allocations(*recorded, address, data);
+                return res;
             }
 
+            ++recorded->memory_writes;
+            recorded->bytes_written += data.size();
+            const auto kind = classify_write(*recorded, address, data.size());
+            record_range(recorded->written_ranges, address, data.size(), kind);
+            link_peb_allocations(*recorded, address, data);
+            write_scratch_pages(*recorded, address, data);
             return {.address = address, .size = data.size()};
+        }
+
+        process_thread_context_result get_thread_context(const managed_process process, const uint32_t thread_id,
+                                                         const bool wow64) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return {.error = process_error::invalid_process};
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                return recorded->child->target->get_thread_context(thread_id, wow64);
+            }
+            return {.error = process_error::unavailable};
+        }
+
+        process_error set_thread_context(const managed_process process, const uint32_t thread_id, const std::span<const uint8_t> context,
+                                         const bool wow64) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return process_error::invalid_process;
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                const auto err = recorded->child->target->set_thread_context(thread_id, context, wow64);
+                if (err == process_error::none)
+                {
+                    ++recorded->context_sets;
+                }
+                return err;
+            }
+            return process_error::unavailable;
+        }
+
+        process_thread_information thread_information(const managed_process process, const uint32_t thread_id) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return {.error = process_error::invalid_process};
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                return recorded->child->target->thread_information(thread_id);
+            }
+            return {.error = process_error::unavailable};
+        }
+
+        process_memory_region query_memory(const managed_process process, const uint64_t address) const override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            const auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return {.error = process_error::invalid_process};
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                return recorded->child->target->query_memory(address);
+            }
+
+            const uint64_t page_addr = address & ~(page_size - 1);
+            for (const auto& alloc : recorded->tracked_allocations)
+            {
+                if (alloc.base <= page_addr && page_addr < alloc.base + alloc.size)
+                {
+                    const uint32_t init_prot = to_nt_protect(alloc.initial_perm);
+                    const uint32_t curr_prot = to_nt_protect(alloc.current_perm);
+                    return {
+                        .base_address = page_addr,
+                        .allocation_base = alloc.base,
+                        .allocation_protect = init_prot,
+                        .region_size = (alloc.base + alloc.size) - page_addr,
+                        .state = 0x1000, // MEM_COMMIT
+                        .protect = curr_prot,
+                        .type = alloc.type,
+                    };
+                }
+            }
+
+            uint64_t next_base = 0x7FFFFFFF0000ULL;
+            for (const auto& alloc : recorded->tracked_allocations)
+            {
+                if (alloc.base > page_addr && alloc.base < next_base)
+                {
+                    next_base = alloc.base;
+                }
+            }
+
+            return {
+                .base_address = page_addr,
+                .allocation_base = 0,
+                .allocation_protect = 0,
+                .region_size = next_base > page_addr ? next_base - page_addr : page_size,
+                .state = 0x10000, // MEM_FREE
+                .protect = 0x01,  // PAGE_NOACCESS
+                .type = 0,
+            };
+        }
+
+        process_image_info image_information(const managed_process process) const override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            const auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return {.error = process_error::invalid_process};
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                return recorded->child->target->image_information();
+            }
+            return {
+                .maximum_stack_size = 1ULL << 20,
+                .committed_stack_size = 0x1000,
+                .subsystem_type = 3,
+                .subsystem_major_version = 6,
+                .major_os_version = 6,
+                .image_characteristics = 0x0022,
+                .machine = static_cast<uint16_t>(recorded->compat_env != 0 ? 0x014C : 0x8664),
+                .image_contains_code = true,
+            };
+        }
+
+        process_error unmap_memory(const managed_process process, const uint64_t address) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return process_error::invalid_process;
+            }
+            if (address == 0)
+            {
+                return process_error::unavailable;
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                const auto err = recorded->child->target->unmap_memory(address);
+                if (err == process_error::none)
+                {
+                    ++recorded->unmapped_views;
+                }
+                return err;
+            }
+            ++recorded->unmapped_views;
+            return process_error::none;
+        }
+
+        process_memory_result map_section_view(const managed_process process, const uint64_t address, const uint64_t size,
+                                               const memory_permission permission, const std::span<const uint8_t> initial_data,
+                                               const uint64_t highest_address = 0) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return {.error = process_error::invalid_process};
+            }
+
+            if (recorded->child && recorded->child->target)
+            {
+                const auto res = recorded->child->target->map_section_view(address, size, permission, initial_data, highest_address);
+                if (res)
+                {
+                    ++recorded->mapped_views;
+                    const uint64_t span = initial_data.empty() ? res.size : std::min<uint64_t>(res.size, initial_data.size());
+                    record_range(recorded->written_ranges, res.address, span, "section_map");
+                }
+                return res;
+            }
+
+            const auto length = align_up(std::max<uint64_t>(size, 1));
+            auto base = address & ~(page_size - 1);
+            if (base == 0)
+            {
+                base = recorded->next_allocation;
+                recorded->next_allocation += align_up(length, 0x10000);
+            }
+            if (highest_address != 0 && (base > highest_address || length - 1 > highest_address - base))
+            {
+                return {.error = process_error::unavailable};
+            }
+
+            ++recorded->mapped_views;
+            record_allocation(*recorded, base, length, permission, 0x40000);
+            if (!initial_data.empty())
+            {
+                const auto copy_len = std::min<size_t>(initial_data.size(), static_cast<size_t>(length));
+                write_scratch_pages(*recorded, base, initial_data.subspan(0, copy_len));
+                record_range(recorded->written_ranges, base, copy_len, "section_map");
+            }
+            else
+            {
+                record_range(recorded->written_ranges, base, length, "section_map");
+            }
+
+            return {.address = base, .size = length, .permission = permission};
+        }
+
+        process_thread_create_result create_thread(const managed_process process, const uint64_t start_address, const uint64_t argument,
+                                                   const uint64_t stack_size, const uint32_t create_flags) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return {.error = process_error::invalid_process};
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                const auto res = recorded->child->target->create_thread(start_address, argument, stack_size, create_flags);
+                if (res)
+                {
+                    ++recorded->remote_threads;
+                }
+                return res;
+            }
+            ++recorded->remote_threads;
+            return {.thread_id = recorded->thread_id + static_cast<uint32_t>(recorded->remote_threads) * 4};
+        }
+
+        process_error queue_apc(const managed_process process, const uint32_t thread_id, const uint64_t apc_routine,
+                                const uint64_t arg1, const uint64_t arg2, const uint64_t arg3, const uint32_t apc_flags) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return process_error::invalid_process;
+            }
+            if (recorded->child && recorded->child->target)
+            {
+                const auto err = recorded->child->target->queue_apc(thread_id, apc_routine, arg1, arg2, arg3, apc_flags);
+                if (err == process_error::none)
+                {
+                    ++recorded->apcs_queued;
+                }
+                return err;
+            }
+            ++recorded->apcs_queued;
+            return process_error::none;
         }
 
       private:
@@ -319,6 +786,308 @@ namespace sogen::py
         static uint64_t align_up(const uint64_t value, const uint64_t alignment = page_size)
         {
             return (value + alignment - 1) & ~(alignment - 1);
+        }
+
+        static bool in_window(const uint64_t addr, const uint64_t size, const uint64_t base, const uint64_t span)
+        {
+            return base != 0 && size > 0 && addr >= base && size <= span && (addr - base) <= (span - size);
+        }
+
+        static uint32_t to_nt_protect(const memory_permission perm)
+        {
+            const bool exec = is_executable(perm);
+            const bool write = is_writable(perm);
+            const bool read = is_readable(perm);
+            if (exec && write)
+            {
+                return 0x40; // PAGE_EXECUTE_READWRITE
+            }
+            if (exec && read)
+            {
+                return 0x20; // PAGE_EXECUTE_READ
+            }
+            if (exec)
+            {
+                return 0x10; // PAGE_EXECUTE
+            }
+            if (write)
+            {
+                return 0x04; // PAGE_READWRITE
+            }
+            if (read)
+            {
+                return 0x02; // PAGE_READONLY
+            }
+            return 0x01; // PAGE_NOACCESS
+        }
+
+        static void retag_ranges_in_alloc(entry& recorded, const tracked_allocation& alloc,
+                                          const std::string_view from_kind, const std::string_view to_kind)
+        {
+            for (auto& r : recorded.written_ranges)
+            {
+                if (r.kind == from_kind && in_window(r.address, r.size, alloc.base, alloc.size))
+                {
+                    r.kind = std::string(to_kind);
+                }
+            }
+        }
+
+        static void record_allocation(entry& recorded, const uint64_t address, const uint64_t size,
+                                      const memory_permission permission, const uint32_t type)
+        {
+            const uint64_t base = address & ~(page_size - 1);
+            const uint64_t aligned_size = align_up(std::max<uint64_t>(size, 1));
+            for (auto& alloc : recorded.tracked_allocations)
+            {
+                if (alloc.base == base)
+                {
+                    alloc.size = std::max(alloc.size, aligned_size);
+                    alloc.current_perm = permission;
+                    if (alloc.peb_linked && is_executable(permission))
+                    {
+                        alloc.peb_linked = false;
+                        retag_ranges_in_alloc(recorded, alloc, "peb_init", "foreign_write");
+                    }
+                    return;
+                }
+                if (alloc.base <= base && base < alloc.base + alloc.size)
+                {
+                    alloc.current_perm = permission;
+                    if (alloc.peb_linked && is_executable(permission))
+                    {
+                        alloc.peb_linked = false;
+                        retag_ranges_in_alloc(recorded, alloc, "peb_init", "foreign_write");
+                    }
+                    return;
+                }
+            }
+            if (recorded.tracked_allocations.size() < written_range_limit)
+            {
+                recorded.tracked_allocations.push_back({
+                    .base = base,
+                    .size = aligned_size,
+                    .initial_perm = permission,
+                    .current_perm = permission,
+                    .type = type,
+                    .peb_linked = false,
+                });
+            }
+        }
+
+        static void erase_tracked_allocation(entry& recorded, const uint64_t address, const uint64_t size)
+        {
+            const uint64_t page_addr = address & ~(page_size - 1);
+            std::erase_if(recorded.tracked_allocations, [&](const tracked_allocation& alloc) {
+                return alloc.base == page_addr ||
+                       (size == 0 && alloc.base <= page_addr && page_addr < alloc.base + alloc.size);
+            });
+        }
+
+        static memory_permission update_tracked_protection(entry& recorded, const uint64_t address, const uint64_t size,
+                                                            const memory_permission permission)
+        {
+            const uint64_t prot_start = address & ~(page_size - 1);
+            const uint64_t prot_len = align_up(std::max<uint64_t>(size, 1));
+            const uint64_t prot_end = prot_start <= UINT64_MAX - prot_len ? prot_start + prot_len : UINT64_MAX;
+            memory_permission old_perm = memory_permission::read_write;
+            bool found = false;
+            for (auto& alloc : recorded.tracked_allocations)
+            {
+                const uint64_t alloc_end = alloc.base + alloc.size;
+                if (alloc.base < prot_end && prot_start < alloc_end)
+                {
+                    if (!found)
+                    {
+                        old_perm = alloc.current_perm;
+                        found = true;
+                    }
+                    alloc.current_perm = permission;
+                    if (alloc.peb_linked && is_executable(permission))
+                    {
+                        alloc.peb_linked = false;
+                        retag_ranges_in_alloc(recorded, alloc, "peb_init", "foreign_write");
+                    }
+                }
+            }
+            return old_perm;
+        }
+
+        static void link_if_nonexec_private(entry& recorded, const uint64_t ptr)
+        {
+            if (ptr == 0)
+            {
+                return;
+            }
+            for (auto& alloc : recorded.tracked_allocations)
+            {
+                if (alloc.type == 0x20000 && !is_executable(alloc.current_perm) &&
+                    alloc.base <= ptr && ptr < alloc.base + alloc.size)
+                {
+                    if (!alloc.peb_linked)
+                    {
+                        alloc.peb_linked = true;
+                        retag_ranges_in_alloc(recorded, alloc, "foreign_write", "peb_init");
+                    }
+                }
+            }
+        }
+
+        static void link_peb_allocations(entry& recorded, const uint64_t address, const std::span<const uint8_t> data)
+        {
+            if (data.empty() || address > UINT64_MAX - data.size())
+            {
+                return;
+            }
+            const uint64_t write_end = address + data.size();
+
+            if (recorded.native_env != 0)
+            {
+                const uint64_t env_end = recorded.native_env + 0x1000;
+                const uint64_t lo = std::max(address, recorded.native_env);
+                const uint64_t hi = std::min(write_end, env_end);
+                if (lo + 8 <= hi)
+                {
+                    const uint64_t rel_start = ((lo - recorded.native_env) + 7) & ~7ULL;
+                    const uint64_t rel_end = hi - recorded.native_env;
+                    for (uint64_t off = rel_start; off + 8 <= rel_end; off += 8)
+                    {
+                        if (off == 0x10 || off == 0x58)
+                        {
+                            continue;
+                        }
+                        uint64_t ptr = 0;
+                        std::memcpy(&ptr, data.data() + (recorded.native_env + off - address), sizeof(ptr));
+                        link_if_nonexec_private(recorded, ptr);
+                    }
+                }
+            }
+
+            if (recorded.compat_env != 0)
+            {
+                const uint64_t env_end = recorded.compat_env + 0x1000;
+                const uint64_t lo = std::max(address, recorded.compat_env);
+                const uint64_t hi = std::min(write_end, env_end);
+                if (lo + 4 <= hi)
+                {
+                    const uint64_t rel_start = ((lo - recorded.compat_env) + 3) & ~3ULL;
+                    const uint64_t rel_end = hi - recorded.compat_env;
+                    for (uint64_t off = rel_start; off + 4 <= rel_end; off += 4)
+                    {
+                        if (off == 0x08 || off == 0x2C)
+                        {
+                            continue;
+                        }
+                        uint32_t ptr32 = 0;
+                        std::memcpy(&ptr32, data.data() + (recorded.compat_env + off - address), sizeof(ptr32));
+                        link_if_nonexec_private(recorded, ptr32);
+                    }
+                }
+            }
+        }
+
+        static std::string classify_write(const entry& recorded, const uint64_t address, const uint64_t size)
+        {
+            if (in_window(address, size, recorded.native_env, 0x1000) ||
+                in_window(address, size, recorded.compat_env, 0x1000) ||
+                in_window(address, size, recorded.native_params, 0x4000) ||
+                in_window(address, size, recorded.compat_params, 0x4000))
+            {
+                return "peb_init";
+            }
+            for (const auto& alloc : recorded.tracked_allocations)
+            {
+                if (alloc.peb_linked && !is_executable(alloc.current_perm) &&
+                    in_window(address, size, alloc.base, alloc.size))
+                {
+                    return "peb_init";
+                }
+            }
+            return "foreign_write";
+        }
+
+        static void record_range(std::vector<written_range>& ranges, const uint64_t address, const uint64_t size, const std::string& kind)
+        {
+            if (size == 0)
+            {
+                return;
+            }
+            if (!ranges.empty())
+            {
+                auto& back = ranges.back();
+                const uint64_t back_end = back.address + back.size;
+                const uint64_t new_end = address + size;
+                if (back.kind == kind && address <= back_end && new_end >= back.address)
+                {
+                    const uint64_t merged_start = std::min(back.address, address);
+                    const uint64_t merged_end = std::max(back_end, new_end);
+                    back.address = merged_start;
+                    back.size = merged_end - merged_start;
+                    return;
+                }
+            }
+            if (ranges.size() < written_range_limit)
+            {
+                ranges.push_back({.address = address, .size = size, .kind = kind});
+            }
+        }
+
+        static void write_scratch_pages(entry& recorded, const uint64_t address, const std::span<const uint8_t> data)
+        {
+            for (uint64_t offset = 0; offset < data.size();)
+            {
+                const auto current = address + offset;
+                const auto page = current & ~(page_size - 1);
+                const auto in_page = current - page;
+                const auto chunk = std::min<uint64_t>(data.size() - offset, page_size - in_page);
+                auto it = recorded.pages.find(page);
+                if (it == recorded.pages.end() && recorded.pages.size() < scratch_page_limit)
+                {
+                    it = recorded.pages.emplace(page, std::array<uint8_t, page_size>{}).first;
+                }
+
+                if (it != recorded.pages.end())
+                {
+                    std::copy_n(data.begin() + static_cast<ptrdiff_t>(offset), chunk, it->second.begin() + static_cast<ptrdiff_t>(in_page));
+                }
+                else
+                {
+                    recorded.bytes_dropped += chunk;
+                }
+                offset += chunk;
+            }
+        }
+
+        static process_memory_read_result read_entry_memory(const entry& recorded, const uint64_t address, const uint64_t size)
+        {
+            constexpr uint64_t read_limit = 16ULL << 20;
+            if (size > read_limit)
+            {
+                return {.error = process_error::resource_limit};
+            }
+
+            if (recorded.child && recorded.child->target)
+            {
+                return recorded.child->target->read_memory(address, size);
+            }
+
+            process_memory_read_result result{};
+            result.data.assign(static_cast<size_t>(size), 0);
+            for (uint64_t offset = 0; offset < size;)
+            {
+                const auto current = address + offset;
+                const auto page = current & ~(page_size - 1);
+                const auto in_page = current - page;
+                const auto chunk = std::min(size - offset, page_size - in_page);
+                if (const auto it = recorded.pages.find(page); it != recorded.pages.end())
+                {
+                    std::copy_n(it->second.begin() + static_cast<ptrdiff_t>(in_page), chunk,
+                                result.data.begin() + static_cast<ptrdiff_t>(offset));
+                }
+                offset += chunk;
+            }
+
+            return result;
         }
 
         entry* find(const managed_process process)
@@ -332,6 +1101,9 @@ namespace sogen::py
         }
 
         uint32_t exit_code_{};
+        child_factory factory_{};
+        uint32_t depth_{};
+        size_t staged_count_{};
         uint64_t refused_{};
         mutable std::mutex mutex_{};
         std::vector<entry> entries_{};

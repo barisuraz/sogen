@@ -239,11 +239,13 @@ namespace sogen::py
     // ----- sogen_windows_emulator -----
 
     sogen_windows_emulator::sogen_windows_emulator(std::unique_ptr<windows_emulator> emulator,
-                                                   std::unique_ptr<recording_process_manager> recorder)
+                                                   std::unique_ptr<recording_process_manager> recorder,
+                                                   std::shared_ptr<std::vector<std::filesystem::path>> reg_files)
         : process_recorder(std::move(recorder)),
           emu(std::move(emulator)),
           callbacks(std::make_shared<callback_registry>(*this->emu)),
-          hooks(std::make_shared<hook_registry>(*this->emu))
+          hooks(std::make_shared<hook_registry>(*this->emu)),
+          imported_reg_files(reg_files ? std::move(reg_files) : std::make_shared<std::vector<std::filesystem::path>>())
     {
     }
 
