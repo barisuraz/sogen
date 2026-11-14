@@ -50,7 +50,8 @@ namespace sogen::py
         nb::class_<api_hook_registry>(m, "ApiHooks")
             .def("__setitem__", &api_hook_registry::set_item)
             .def("__delitem__", &api_hook_registry::del_item)
-            .def("clear", &api_hook_registry::clear);
+            .def("clear", &api_hook_registry::clear)
+            .def_prop_ro("errors", [](const api_hook_registry& self) { return self.errors; });
 
         nb::class_<hook_registry>(m, "Hooks")
             .def("memory_execution", &hook_registry::memory_execution)

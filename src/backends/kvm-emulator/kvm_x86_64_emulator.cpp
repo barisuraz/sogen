@@ -169,58 +169,52 @@ namespace sogen::kvm
             }
         }
 
-#if defined(KVM_SET_GUEST_DEBUG) && defined(KVM_GUESTDBG_ENABLE) && defined(KVM_GUESTDBG_SINGLESTEP)
-        void enable_guest_single_step(const int vcpu_fd)
+        // Execution breakpoints use the debug registers through KVM's guest debug interface: KVM loads DR0-DR3/DR7
+        // from kvm_guest_debug into the hardware while the guest runs and reports each hit as KVM_EXIT_DEBUG.
+        // The guest's own debug registers (KVM_GET_DEBUGREGS, which the emulator reads for thread contexts) stay
+        // untouched, and no guest memory is patched.
+        constexpr size_t hardware_breakpoint_count = 4;
+        constexpr uint64_t dr6_breakpoint_hits = 0xF;
+        constexpr uint64_t dr7_fixed_bits = 0x600; // GE plus the reserved bit 10, as QEMU programs it
+        constexpr uint64_t rflags_resume = 1ull << 16;
+        constexpr uint32_t debug_exception_vector = 1;
+
+        struct hardware_breakpoint
         {
-            kvm_guest_debug debug{};
-            debug.control = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_SINGLESTEP;
-            check_ioctl_result(::ioctl(vcpu_fd, KVM_SET_GUEST_DEBUG, &debug), "KVM_SET_GUEST_DEBUG");
-        }
-
-        void clear_guest_debug_control_noexcept(const int vcpu_fd) noexcept
-        {
-            kvm_guest_debug debug{};
-            (void)::ioctl(vcpu_fd, KVM_SET_GUEST_DEBUG, &debug);
-        }
-#else
-        void enable_guest_single_step(const int)
-        {
-            throw std::runtime_error("KVM backend single-step requires KVM guest debug support");
-        }
-
-        void clear_guest_debug_control_noexcept(const int) noexcept
-        {
-        }
-#endif
-
-        class scoped_guest_debug
-        {
-          public:
-            scoped_guest_debug(const int vcpu_fd, const bool enable)
-                : vcpu_fd_(vcpu_fd),
-                  active_(enable)
-            {
-                if (this->active_)
-                {
-                    enable_guest_single_step(this->vcpu_fd_);
-                }
-            }
-
-            scoped_guest_debug(const scoped_guest_debug&) = delete;
-            scoped_guest_debug& operator=(const scoped_guest_debug&) = delete;
-
-            ~scoped_guest_debug()
-            {
-                if (this->active_)
-                {
-                    clear_guest_debug_control_noexcept(this->vcpu_fd_);
-                }
-            }
-
-          private:
-            int vcpu_fd_ = -1;
-            bool active_ = false;
+            uint64_t address{};
+            size_t users{};
         };
+
+        kvm_guest_debug make_guest_debug(const std::array<hardware_breakpoint, hardware_breakpoint_count>& breakpoints,
+                                         const bool single_step)
+        {
+            kvm_guest_debug debug{};
+            uint64_t dr7 = 0;
+            for (size_t i = 0; i < breakpoints.size(); ++i)
+            {
+                if (breakpoints[i].users == 0)
+                {
+                    continue;
+                }
+
+                // L<i> enable, R/W<i> = 00 (instruction execution), LEN<i> = 00.
+                debug.arch.debugreg[i] = breakpoints[i].address;
+                dr7 |= 1ull << (i * 2);
+            }
+
+            if (dr7 != 0)
+            {
+                debug.control |= KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP;
+                debug.arch.debugreg[7] = dr7 | dr7_fixed_bits;
+            }
+
+            if (single_step)
+            {
+                debug.control |= KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_SINGLESTEP;
+            }
+
+            return debug;
+        }
 
         // No-op handler whose only purpose is to interrupt a blocking KVM_RUN ioctl so the
         // run loop can observe a pending stop request. Installed without SA_RESTART so the
@@ -468,7 +462,27 @@ namespace sogen::kvm
                 }
 
                 const bool single_step = count == 1;
-                const scoped_guest_debug guest_debug(this->vcpu_fd_.get(), single_step);
+
+                struct single_step_scope
+                {
+                    kvm_x86_64_emulator* self;
+                    bool active;
+
+                    ~single_step_scope()
+                    {
+                        if (this->active)
+                        {
+                            this->self->single_step_ = false;
+                            this->self->apply_guest_debug_noexcept();
+                        }
+                    }
+                } const guest_debug{.self = this, .active = single_step};
+
+                if (single_step)
+                {
+                    this->single_step_ = true;
+                    this->apply_guest_debug();
+                }
 
                 this->stop_requested_ = false;
                 this->vcpu_thread_.store(pthread_self(), std::memory_order_release);
@@ -567,6 +581,12 @@ namespace sogen::kvm
 
                         return;
                     case KVM_EXIT_DEBUG:
+                        if (this->handle_hardware_breakpoint_exit())
+                        {
+                            // The instruction has not run yet; with start(1) the single-step exit follows it.
+                            continue;
+                        }
+
                         if (single_step)
                         {
                             this->run_memory_execution_hooks(step_rip);
@@ -1043,10 +1063,14 @@ namespace sogen::kvm
                 return hook;
             }
 
+            // Execution hooks on a single address are backed by a hardware breakpoint (DR0-DR3), so they fire while the
+            // guest runs natively. Hooks on the same address share one breakpoint; a fifth distinct address throws.
             emulator_hook* hook_memory_execution(uint64_t address, memory_execution_hook_callback callback) override
             {
+                const auto slot = this->acquire_hardware_breakpoint(address);
                 auto* hook = this->make_hook();
                 this->memory_execution_hooks_[hook] = execution_hook_entry{.address = address, .size = 1, .callback = std::move(callback)};
+                this->breakpoint_hooks_[hook] = slot;
                 return hook;
             }
 
@@ -1123,6 +1147,12 @@ namespace sogen::kvm
                 this->memory_execution_hooks_.erase(hook);
                 this->memory_read_hooks_.erase(hook);
                 this->memory_write_hooks_.erase(hook);
+
+                if (const auto breakpoint = this->breakpoint_hooks_.find(hook); breakpoint != this->breakpoint_hooks_.end())
+                {
+                    this->release_hardware_breakpoint(breakpoint->second);
+                    this->breakpoint_hooks_.erase(breakpoint);
+                }
             }
 
             void serialize_state(utils::buffer_serializer& buffer, bool) const override
@@ -2295,6 +2325,123 @@ namespace sogen::kvm
                 (void)::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events);
             }
 
+            size_t acquire_hardware_breakpoint(const uint64_t address)
+            {
+                std::optional<size_t> free_slot{};
+                for (size_t i = 0; i < this->hardware_breakpoints_.size(); ++i)
+                {
+                    auto& breakpoint = this->hardware_breakpoints_[i];
+                    if (breakpoint.users != 0 && breakpoint.address == address)
+                    {
+                        ++breakpoint.users;
+                        return i;
+                    }
+
+                    if (breakpoint.users == 0 && !free_slot)
+                    {
+                        free_slot = i;
+                    }
+                }
+
+                if (!free_slot)
+                {
+                    std::ostringstream stream;
+                    stream << "KVM backend: cannot hook execution at 0x" << std::hex << address << ": all " << hardware_breakpoint_count
+                           << " hardware breakpoints (DR0-DR3) are in use";
+                    throw std::runtime_error(stream.str());
+                }
+
+                this->hardware_breakpoints_[*free_slot] = hardware_breakpoint{.address = address, .users = 1};
+                try
+                {
+                    this->apply_guest_debug();
+                }
+                catch (...)
+                {
+                    this->hardware_breakpoints_[*free_slot] = {};
+                    throw;
+                }
+
+                return *free_slot;
+            }
+
+            void release_hardware_breakpoint(const size_t slot)
+            {
+                auto& breakpoint = this->hardware_breakpoints_.at(slot);
+                if (breakpoint.users == 0 || --breakpoint.users != 0)
+                {
+                    return;
+                }
+
+                breakpoint = {};
+                this->apply_guest_debug_noexcept();
+            }
+
+            void apply_guest_debug()
+            {
+                auto debug = make_guest_debug(this->hardware_breakpoints_, this->single_step_);
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_GUEST_DEBUG, &debug), "KVM_SET_GUEST_DEBUG");
+            }
+
+            void apply_guest_debug_noexcept() noexcept
+            {
+                auto debug = make_guest_debug(this->hardware_breakpoints_, this->single_step_);
+                (void)::ioctl(this->vcpu_fd_.get(), KVM_SET_GUEST_DEBUG, &debug);
+            }
+
+            // A #DB from one of our breakpoints arrives as KVM_EXIT_DEBUG before the instruction executes. Run the
+            // hooks registered on that address (not the global execution hooks: nothing else executed), then resume
+            // with RFLAGS.RF so the instruction runs once without re-triggering the breakpoint and without a
+            // single-step. A #DB we did not cause (guest TF) falls through to handle_debug_exit.
+            bool handle_hardware_breakpoint_exit()
+            {
+                const auto& arch = this->run_->debug.arch;
+                if (arch.exception != debug_exception_vector || (arch.dr6 & dr6_breakpoint_hits) == 0)
+                {
+                    return false;
+                }
+
+                const auto address = arch.pc;
+                bool ours = false;
+                for (size_t i = 0; i < this->hardware_breakpoints_.size(); ++i)
+                {
+                    const auto& breakpoint = this->hardware_breakpoints_[i];
+                    if ((arch.dr6 & (1ull << i)) != 0 && breakpoint.users != 0 && breakpoint.address == address)
+                    {
+                        ours = true;
+                    }
+                }
+
+                if (!ours)
+                {
+                    return false;
+                }
+
+                std::vector<memory_execution_hook_callback> callbacks{};
+                for (const auto& [hook, entry] : this->memory_execution_hooks_)
+                {
+                    if (this->breakpoint_hooks_.contains(hook) && entry.address && *entry.address == address)
+                    {
+                        callbacks.push_back(entry.callback);
+                    }
+                }
+
+                const auto rip = this->read_instruction_pointer();
+                for (const auto& callback : callbacks)
+                {
+                    callback(*this, address);
+                }
+
+                if (this->read_instruction_pointer() == rip)
+                {
+                    auto regs = this->get_regs();
+                    regs.rflags |= rflags_resume;
+                    this->set_regs(regs);
+                }
+
+                return true;
+            }
+
             bool handle_debug_exit()
             {
                 const auto rip = this->read_instruction_pointer();
@@ -2698,6 +2845,9 @@ namespace sogen::kvm
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_write_hooks_{};
             std::map<uint64_t, mmio_region> mmio_regions_{};
             instruction_hook_entry* syscall_hook_ = nullptr;
+            std::array<hardware_breakpoint, hardware_breakpoint_count> hardware_breakpoints_{};
+            std::unordered_map<emulator_hook*, size_t> breakpoint_hooks_{};
+            bool single_step_ = false;
         };
 
         kvm_segment make_segment(const uint16_t selector, const bool is_code, const bool is_user)

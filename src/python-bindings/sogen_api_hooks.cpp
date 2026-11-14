@@ -185,7 +185,12 @@ namespace sogen::py
         entry.callback = std::move(callback);
         entry.cc = signature.cc;
         entry.params = std::move(signature.params);
+        const auto known_errors = this->errors.size();
         this->refresh_index();
+        if (this->errors.size() > known_errors)
+        {
+            throw std::runtime_error(this->errors.back());
+        }
     }
 
     nb::list api_hook_registry::resolve_params(const api_hook_entry& entry) const
@@ -313,15 +318,37 @@ namespace sogen::py
                 continue;
             }
 
-            auto* hook = this->win_emu->emu().hook_memory_execution(address, [this, address](cpu_interface&, uint64_t) {
-                try
+            // A backend with a fixed number of address hooks (KVM: four hardware breakpoints) refuses the rest. That
+            // must not escape into the module-load callback that resyncs the hooks, so it is reported (stderr and
+            // ApiHooks.errors) and raised from the assignment that caused it.
+            emulator_hook* hook{};
+            try
+            {
+                hook = this->win_emu->emu().hook_memory_execution(address, [this, address](cpu_interface&, uint64_t) {
+                    try
+                    {
+                        this->dispatch_address(address);
+                    }
+                    catch (...)
+                    {
+                    }
+                });
+            }
+            catch (const std::exception& e)
+            {
+                std::string names{};
+                for (const auto& hit : this->address_index.at(address))
                 {
-                    this->dispatch_address(address);
+                    names += (names.empty() ? "" : ", ") + hit.module_name + "!" + hit.export_name;
                 }
-                catch (...)
+                auto message = std::string("API hook ") + names + " not installed: " + e.what();
+                if (std::ranges::find(this->errors, message) == this->errors.end())
                 {
+                    std::fprintf(stderr, "[sogen] %s\n", message.c_str());
+                    this->errors.push_back(std::move(message));
                 }
-            });
+                continue;
+            }
             this->address_hooks.emplace(address, hook_handle{this->win_emu->emu(), hook, nb::none()});
         }
     }

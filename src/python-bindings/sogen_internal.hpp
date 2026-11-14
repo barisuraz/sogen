@@ -137,6 +137,7 @@ namespace sogen::py
         std::map<std::string, api_hook_entry, std::less<>> entries{};
         std::map<uint64_t, std::vector<api_hook_hit>> address_index{};
         std::map<uint64_t, hook_handle> address_hooks{};
+        std::vector<std::string> errors{};
         utils::callback_id_type module_load_id{};
         utils::callback_id_type module_unload_id{};
 
