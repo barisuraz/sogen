@@ -185,11 +185,32 @@ namespace sogen::kvm
         constexpr uint64_t efer_nxe = 1ull << 11;
         constexpr uint64_t cr4_pge = 1ull << 7;
 
+        // DR7 R/W field: 00 instruction execution, 01 data writes.
+        constexpr uint64_t dr7_rw_execute = 0;
+        constexpr uint64_t dr7_rw_write = 1;
+
         struct hardware_breakpoint
         {
             uint64_t address{};
             size_t users{};
+            uint64_t rw{dr7_rw_execute};
+            uint64_t length{1};
         };
+
+        uint64_t dr7_length_bits(const uint64_t length)
+        {
+            switch (length)
+            {
+            case 2:
+                return 1;
+            case 8:
+                return 2;
+            case 4:
+                return 3;
+            default:
+                return 0;
+            }
+        }
 
         kvm_guest_debug make_guest_debug(const std::array<hardware_breakpoint, hardware_breakpoint_count>& breakpoints,
                                          const bool single_step)
@@ -203,9 +224,10 @@ namespace sogen::kvm
                     continue;
                 }
 
-                // L<i> enable, R/W<i> = 00 (instruction execution), LEN<i> = 00.
+                // L<i> enable; R/W<i> and LEN<i> (00/00 for an instruction breakpoint).
                 debug.arch.debugreg[i] = breakpoints[i].address;
                 dr7 |= 1ull << (i * 2);
+                dr7 |= ((breakpoints[i].rw | (dr7_length_bits(breakpoints[i].length) << 2)) << (16 + i * 4));
             }
 
             if (dr7 != 0)
@@ -1055,7 +1077,13 @@ namespace sogen::kvm
 
             bool try_write_memory(uint64_t address, const void* data, size_t size) override
             {
-                return detail::access_memory(this->mapped_pages_, address, const_cast<void*>(data), size, true);
+                if (!detail::access_memory(this->mapped_pages_, address, const_cast<void*>(data), size, true))
+                {
+                    return false;
+                }
+
+                this->notify_emulator_write(address, size);
+                return true;
             }
 
             // Fine-grained memory read/write/execution and basic-block hooks are registered for API
@@ -1074,7 +1102,7 @@ namespace sogen::kvm
             // guest runs natively. Hooks on the same address share one breakpoint; a fifth distinct address throws.
             emulator_hook* hook_memory_execution(uint64_t address, memory_execution_hook_callback callback) override
             {
-                const auto slot = this->acquire_hardware_breakpoint(address);
+                const auto slot = this->acquire_hardware_breakpoint(address, dr7_rw_execute, 1);
                 auto* hook = this->make_hook();
                 this->memory_execution_hooks_[hook] = execution_hook_entry{.address = address, .size = 1, .callback = std::move(callback)};
                 this->breakpoint_hooks_[hook] = slot;
@@ -1086,6 +1114,23 @@ namespace sogen::kvm
                 auto* hook = this->make_hook();
                 this->memory_execution_hooks_[hook] =
                     execution_hook_entry{.address = address, .size = size, .callback = std::move(callback)};
+                return hook;
+            }
+
+            // A write watchpoint is a data breakpoint in one of the debug registers shared with the execution hooks above.
+            // Writes the emulator makes itself (syscall handlers) do not go through the CPU, so write_memory checks the
+            // watched ranges too.
+            emulator_hook* hook_memory_write_watch(uint64_t address, uint64_t size, memory_write_watch_callback callback) override
+            {
+                if ((size != 1 && size != 2 && size != 4 && size != 8) || (address % size) != 0)
+                {
+                    throw std::runtime_error("KVM write watchpoints cover 1, 2, 4 or 8 naturally aligned bytes");
+                }
+
+                const auto slot = this->acquire_hardware_breakpoint(address, dr7_rw_write, size);
+                auto* hook = this->make_hook();
+                this->write_watches_[hook] =
+                    write_watch_entry{.address = address, .size = size, .slot = slot, .callback = std::move(callback)};
                 return hook;
             }
 
@@ -1160,6 +1205,12 @@ namespace sogen::kvm
                     this->release_hardware_breakpoint(breakpoint->second);
                     this->breakpoint_hooks_.erase(breakpoint);
                 }
+
+                if (const auto watch = this->write_watches_.find(hook); watch != this->write_watches_.end())
+                {
+                    this->release_hardware_breakpoint(watch->second.slot);
+                    this->write_watches_.erase(watch);
+                }
             }
 
             void serialize_state(utils::buffer_serializer& buffer, bool) const override
@@ -1170,6 +1221,29 @@ namespace sogen::kvm
             void deserialize_state(utils::buffer_deserializer& buffer, bool) override
             {
                 this->restore_registers(buffer.read_vector<std::byte>());
+            }
+
+            void notify_emulator_write(const uint64_t address, const size_t size)
+            {
+                if (this->write_watches_.empty() || size == 0)
+                {
+                    return;
+                }
+
+                std::vector<memory_write_watch_callback> callbacks{};
+                for (const auto& [_, watch] : this->write_watches_)
+                {
+                    if (address < watch.address + watch.size && watch.address < address + size)
+                    {
+                        callbacks.push_back(watch.callback);
+                    }
+                }
+
+                const auto rip = callbacks.empty() ? 0 : this->read_instruction_pointer();
+                for (const auto& callback : callbacks)
+                {
+                    callback(*this, rip, true);
+                }
             }
 
             bool supports_execution_traps() const override
@@ -2459,13 +2533,13 @@ namespace sogen::kvm
                 (void)::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events);
             }
 
-            size_t acquire_hardware_breakpoint(const uint64_t address)
+            size_t acquire_hardware_breakpoint(const uint64_t address, const uint64_t rw, const uint64_t length)
             {
                 std::optional<size_t> free_slot{};
                 for (size_t i = 0; i < this->hardware_breakpoints_.size(); ++i)
                 {
                     auto& breakpoint = this->hardware_breakpoints_[i];
-                    if (breakpoint.users != 0 && breakpoint.address == address)
+                    if (breakpoint.users != 0 && breakpoint.address == address && breakpoint.rw == rw && breakpoint.length == length)
                     {
                         ++breakpoint.users;
                         return i;
@@ -2480,12 +2554,12 @@ namespace sogen::kvm
                 if (!free_slot)
                 {
                     std::ostringstream stream;
-                    stream << "KVM backend: cannot hook execution at 0x" << std::hex << address << ": all " << hardware_breakpoint_count
-                           << " hardware breakpoints (DR0-DR3) are in use";
+                    stream << "KVM backend: cannot " << (rw == dr7_rw_write ? "watch writes to" : "hook execution at") << " 0x" << std::hex
+                           << address << ": all " << std::dec << hardware_breakpoint_count << " hardware breakpoints (DR0-DR3) are in use";
                     throw std::runtime_error(stream.str());
                 }
 
-                this->hardware_breakpoints_[*free_slot] = hardware_breakpoint{.address = address, .users = 1};
+                this->hardware_breakpoints_[*free_slot] = hardware_breakpoint{.address = address, .users = 1, .rw = rw, .length = length};
                 try
                 {
                     this->apply_guest_debug();
@@ -2537,12 +2611,45 @@ namespace sogen::kvm
 
                 const auto address = arch.pc;
                 bool ours = false;
+                std::vector<size_t> watch_slots{};
                 for (size_t i = 0; i < this->hardware_breakpoints_.size(); ++i)
                 {
                     const auto& breakpoint = this->hardware_breakpoints_[i];
-                    if ((arch.dr6 & (1ull << i)) != 0 && breakpoint.users != 0 && breakpoint.address == address)
+                    if ((arch.dr6 & (1ull << i)) == 0 || breakpoint.users == 0)
+                    {
+                        continue;
+                    }
+
+                    if (breakpoint.rw == dr7_rw_write)
+                    {
+                        watch_slots.push_back(i);
+                    }
+                    else if (breakpoint.address == address)
                     {
                         ours = true;
+                    }
+                }
+
+                // Write watchpoints trap after the instruction: report them and resume, nothing to step over.
+                if (!watch_slots.empty())
+                {
+                    std::vector<memory_write_watch_callback> watch_callbacks{};
+                    for (const auto& [_, watch] : this->write_watches_)
+                    {
+                        if (std::ranges::find(watch_slots, watch.slot) != watch_slots.end())
+                        {
+                            watch_callbacks.push_back(watch.callback);
+                        }
+                    }
+
+                    for (const auto& callback : watch_callbacks)
+                    {
+                        callback(*this, address, false);
+                    }
+
+                    if (!ours)
+                    {
+                        return true;
                     }
                 }
 
@@ -2981,6 +3088,16 @@ namespace sogen::kvm
             instruction_hook_entry* syscall_hook_ = nullptr;
             std::array<hardware_breakpoint, hardware_breakpoint_count> hardware_breakpoints_{};
             std::unordered_map<emulator_hook*, size_t> breakpoint_hooks_{};
+
+            struct write_watch_entry
+            {
+                uint64_t address{};
+                uint64_t size{};
+                size_t slot{};
+                memory_write_watch_callback callback{};
+            };
+
+            std::unordered_map<emulator_hook*, write_watch_entry> write_watches_{};
             bool single_step_ = false;
             execution_trap_callback execution_trap_callback_{};
             bool guest_tlb_flush_pending_ = false;

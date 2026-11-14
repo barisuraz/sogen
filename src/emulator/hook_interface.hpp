@@ -55,6 +55,10 @@ namespace sogen
 
     using memory_access_hook_callback = std::function<void(cpu_interface& cpu, uint64_t address, const void* data, size_t size)>;
     using memory_execution_hook_callback = std::function<void(cpu_interface& cpu, uint64_t address)>;
+    // Write watchpoint hit: next_ip is the instruction pointer after the guest's writing instruction (data breakpoints
+    // trap after the write); by_emulator is true when the emulator itself wrote the watched bytes (e.g. a syscall
+    // handler filling an output buffer), in which case next_ip is just the current instruction pointer.
+    using memory_write_watch_callback = std::function<void(cpu_interface& cpu, uint64_t next_ip, bool by_emulator)>;
 
     using memory_violation_hook_callback = std::function<memory_violation_continuation(
         cpu_interface& cpu, uint64_t address, size_t size, memory_operation operation, memory_violation_type type)>;
@@ -88,6 +92,14 @@ namespace sogen
         virtual emulator_hook* hook_memory_range_execution(uint64_t address, uint64_t size, memory_execution_hook_callback callback) = 0;
         virtual emulator_hook* hook_memory_read(uint64_t address, uint64_t size, memory_access_hook_callback callback) = 0;
         virtual emulator_hook* hook_memory_write(uint64_t address, uint64_t size, memory_access_hook_callback callback) = 0;
+
+        // Write watchpoint on [address, address + size), size 1, 2, 4 or 8 and naturally aligned, for backends that run the
+        // guest natively and can arm a CPU data breakpoint (KVM: the debug registers). The address need not be mapped yet.
+        // Returns nullptr if the backend has no write watchpoints; throws if it has no free debug register.
+        virtual emulator_hook* hook_memory_write_watch(uint64_t /*address*/, uint64_t /*size*/, memory_write_watch_callback /*callback*/)
+        {
+            return nullptr;
+        }
 
         virtual emulator_hook* hook_instruction(int instruction_type, instruction_hook_callback callback) = 0;
 

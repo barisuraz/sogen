@@ -100,6 +100,27 @@ namespace sogen::py
         uint64_t origin_address{};
     };
 
+    // A write to a watched address (hooks.memory_write_at). next_ip follows the writing instruction for CPU writes;
+    // for writes the emulator makes itself (by_emulator, e.g. a syscall output buffer) syscall names the handler.
+    // stack holds return-address candidates of the current thread, innermost first; caller_* is the first one outside
+    // ntdll / kernelbase / kernel32 / wow64*.dll.
+    struct write_watch_hit
+    {
+        uint64_t address{};
+        uint64_t size{};
+        uint64_t next_ip{};
+        std::string module{};
+        uint64_t offset{};
+        uint32_t thread_id{};
+        bool by_emulator{};
+        std::string syscall{};
+        std::map<std::string, uint64_t> registers{};
+        std::vector<uint64_t> stack{};
+        std::vector<std::string> stack_modules{};
+        std::string caller_module{};
+        uint64_t caller_address{};
+    };
+
     struct api_hook_target
     {
         std::optional<std::string> module{};
@@ -190,6 +211,7 @@ namespace sogen::py
         hook_handle memory_execution_at(uint64_t address, nb::object callback);
         hook_handle memory_read(uint64_t address, uint64_t size, nb::object callback);
         hook_handle memory_write(uint64_t address, uint64_t size, nb::object callback);
+        hook_handle memory_write_at(uint64_t address, uint64_t size, nb::object callback);
         hook_handle instruction(x86_hookable_instructions instruction_type, nb::object callback);
         hook_handle interrupt(nb::object callback);
         hook_handle memory_violation(nb::object callback);

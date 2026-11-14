@@ -651,6 +651,20 @@ namespace sogen
         // backend has no execution traps. Only memory made executable after enabling is armed.
         bool enable_first_execution_traps(bool enable);
 
+        // Name of the syscall whose handler is running, empty outside a handler (for reporting emulator-side writes).
+        std::string_view current_syscall_name{};
+
+        struct stack_return_address
+        {
+            std::string module{};
+            uint64_t address{};
+        };
+
+        // Return-address candidates on the current thread's stack (values inside a module, preceded by a call), innermost
+        // first: the stack of the current mode (32-bit in WOW64 code), then, from 64-bit code in a WOW64 process, the
+        // saved 32-bit stack. skip_system drops ntdll, kernelbase, kernel32 and the wow64 DLLs.
+        std::vector<stack_return_address> scan_return_addresses(size_t max_count, bool skip_system);
+
         bool uses_relative_time() const
         {
             return this->use_relative_time_;
@@ -899,11 +913,7 @@ namespace sogen
 
         std::map<uint64_t, std::vector<emulator_hook*>> section_first_execution_hooks_{};
 
-        struct execution_trap_origin
-        {
-            std::string module{};
-            uint64_t address{};
-        };
+        using execution_trap_origin = stack_return_address;
 
         std::vector<execution_trap_origin> execution_trap_origins_{};
         std::unordered_map<uint64_t, size_t> execution_trap_origin_by_page_{};

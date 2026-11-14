@@ -189,6 +189,8 @@ namespace sogen
                 syscalls::flush_gdi_batch(c);
             }
 
+            win_emu.current_syscall_name = entry->second.name;
+            const auto clear_syscall_name = utils::finally([&] { win_emu.current_syscall_name = {}; });
             if (use_fallback)
             {
                 answer_unimplemented_win32k_syscall(c, static_cast<uint32_t>(syscall_id), entry->second.name);

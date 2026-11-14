@@ -1367,11 +1367,19 @@ namespace sogen
     // if the 64-bit one has none.
     windows_emulator::execution_trap_origin windows_emulator::find_execution_trap_origin()
     {
+        auto origins = this->scan_return_addresses(1, true);
+        return origins.empty() ? execution_trap_origin{} : std::move(origins.front());
+    }
+
+    std::vector<windows_emulator::stack_return_address> windows_emulator::scan_return_addresses(const size_t max_count,
+                                                                                                const bool skip_system)
+    {
         constexpr size_t slots = 512;
         auto& cpu = this->active_cpu();
+        std::vector<stack_return_address> result{};
 
-        const auto scan = [&](const uint64_t stack, const size_t width) -> std::optional<execution_trap_origin> {
-            for (size_t i = 0; i < slots; ++i)
+        const auto scan = [&](const uint64_t stack, const size_t width) {
+            for (size_t i = 0; i < slots && result.size() < max_count; ++i)
             {
                 uint64_t value{};
                 if (!cpu.try_read_memory(stack + i * width, &value, width))
@@ -1380,32 +1388,26 @@ namespace sogen
                 }
 
                 const auto* mod = this->mod_manager.find_by_address(value);
-                if (!mod || is_system_caller_module(mod->name) || !follows_call(cpu, value))
+                if (!mod || (skip_system && is_system_caller_module(mod->name)) || !follows_call(cpu, value))
                 {
                     continue;
                 }
 
-                return execution_trap_origin{.module = mod->name, .address = value};
+                result.push_back(stack_return_address{.module = mod->name, .address = value});
             }
-
-            return std::nullopt;
         };
 
-        if (auto origin = scan(cpu.read_stack_pointer(), sizeof(uint64_t)))
-        {
-            return std::move(*origin);
-        }
+        auto* x64 = dynamic_cast<x86_64_cpu*>(&cpu);
+        const bool compat = x64 && is_32bit_code_segment(*x64);
+        scan(compat ? (cpu.read_stack_pointer() & 0xFFFFFFFF) : cpu.read_stack_pointer(), compat ? sizeof(uint32_t) : sizeof(uint64_t));
 
         auto& thread = this->current_thread();
-        if (this->process.is_wow64_process && thread.wow64_cpu_reserved)
+        if (!compat && result.size() < max_count && this->process.is_wow64_process && thread.wow64_cpu_reserved)
         {
-            if (auto origin = scan(thread.wow64_cpu_reserved->read().Context.Esp, sizeof(uint32_t)))
-            {
-                return std::move(*origin);
-            }
+            scan(thread.wow64_cpu_reserved->read().Context.Esp, sizeof(uint32_t));
         }
 
-        return {};
+        return result;
     }
 
     bool windows_emulator::enable_first_execution_traps(const bool enable)

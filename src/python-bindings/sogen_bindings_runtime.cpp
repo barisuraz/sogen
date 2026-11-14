@@ -58,6 +58,7 @@ namespace sogen::py
             .def("memory_execution_at", &hook_registry::memory_execution_at)
             .def("memory_read", &hook_registry::memory_read)
             .def("memory_write", &hook_registry::memory_write)
+            .def("memory_write_at", &hook_registry::memory_write_at, nb::arg("address"), nb::arg("size"), nb::arg("callback"))
             .def("instruction", &hook_registry::instruction)
             .def("interrupt", &hook_registry::interrupt)
             .def("memory_violation", &hook_registry::memory_violation)
@@ -128,6 +129,21 @@ namespace sogen::py
             .def_ro("written", &first_execution_info::written)
             .def_ro("origin_module", &first_execution_info::origin_module)
             .def_ro("origin_address", &first_execution_info::origin_address);
+
+        nb::class_<write_watch_hit>(m, "WriteWatchHit")
+            .def_ro("address", &write_watch_hit::address)
+            .def_ro("size", &write_watch_hit::size)
+            .def_ro("next_ip", &write_watch_hit::next_ip)
+            .def_ro("module", &write_watch_hit::module)
+            .def_ro("offset", &write_watch_hit::offset)
+            .def_ro("thread_id", &write_watch_hit::thread_id)
+            .def_ro("by_emulator", &write_watch_hit::by_emulator)
+            .def_ro("syscall", &write_watch_hit::syscall)
+            .def_ro("registers", &write_watch_hit::registers)
+            .def_ro("stack", &write_watch_hit::stack)
+            .def_ro("stack_modules", &write_watch_hit::stack_modules)
+            .def_ro("caller_module", &write_watch_hit::caller_module)
+            .def_ro("caller_address", &write_watch_hit::caller_address);
 
         auto callbacks_class = nb::class_<callback_registry>(m, "Callbacks");
         bind_callback_property<&callback_registry::module_load_cb>(callbacks_class, "on_module_load", "module_load");

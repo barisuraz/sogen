@@ -63,6 +63,100 @@ namespace sogen::py
         return make_hook(hook);
     }
 
+    namespace
+    {
+        write_watch_hit make_write_watch_hit(windows_emulator& win_emu, const uint64_t address, const uint64_t size, const uint64_t next_ip,
+                                             const bool by_emulator)
+        {
+            write_watch_hit hit{.address = address, .size = size, .next_ip = next_ip, .by_emulator = by_emulator};
+            if (by_emulator)
+            {
+                hit.syscall = std::string(win_emu.current_syscall_name);
+            }
+
+            if (const auto* mod = win_emu.mod_manager.find_by_address(next_ip))
+            {
+                hit.module = mod->name;
+                hit.offset = next_ip - mod->image_base;
+            }
+
+            try
+            {
+                hit.thread_id = win_emu.current_thread().id;
+            }
+            catch (const std::exception&)
+            {
+            }
+
+            static constexpr std::array<std::pair<const char*, x86_register>, 18> general_registers{{
+                {"rax", x86_register::rax},
+                {"rbx", x86_register::rbx},
+                {"rcx", x86_register::rcx},
+                {"rdx", x86_register::rdx},
+                {"rsi", x86_register::rsi},
+                {"rdi", x86_register::rdi},
+                {"rbp", x86_register::rbp},
+                {"rsp", x86_register::rsp},
+                {"r8", x86_register::r8},
+                {"r9", x86_register::r9},
+                {"r10", x86_register::r10},
+                {"r11", x86_register::r11},
+                {"r12", x86_register::r12},
+                {"r13", x86_register::r13},
+                {"r14", x86_register::r14},
+                {"r15", x86_register::r15},
+                {"rip", x86_register::rip},
+                {"rflags", x86_register::rflags},
+            }};
+
+            if (auto* x64 = dynamic_cast<x86_64_cpu*>(&win_emu.active_cpu()))
+            {
+                for (const auto& [name, reg] : general_registers)
+                {
+                    hit.registers[name] = x64->reg(reg);
+                }
+            }
+
+            try
+            {
+                for (auto& frame : win_emu.scan_return_addresses(16, false))
+                {
+                    hit.stack.push_back(frame.address);
+                    hit.stack_modules.push_back(std::move(frame.module));
+                }
+
+                const auto callers = win_emu.scan_return_addresses(1, true);
+                if (!callers.empty())
+                {
+                    hit.caller_module = callers.front().module;
+                    hit.caller_address = callers.front().address;
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+
+            return hit;
+        }
+    }
+
+    hook_handle hook_registry::memory_write_at(const uint64_t address, const uint64_t size, nb::object callback)
+    {
+        auto* win_emu = this->emu;
+        auto* hook = win_emu->emu().hook_memory_write_watch(
+            address, size,
+            [win_emu, address, size, cb = std::move(callback)](cpu_interface&, const uint64_t next_ip, const bool by_emulator) {
+                nb::gil_scoped_acquire gil{};
+                cb(make_write_watch_hit(*win_emu, address, size, next_ip, by_emulator));
+            });
+        if (!hook)
+        {
+            throw std::runtime_error("memory_write_at needs a backend with write watchpoints (kvm)");
+        }
+
+        return make_hook(hook);
+    }
+
     hook_handle hook_registry::instruction(x86_hookable_instructions instruction_type, nb::object callback)
     {
         auto* hook = this->emu->x64_emu().hook_instruction(instruction_type, [cb = std::move(callback)](cpu_interface&, uint64_t data) {
