@@ -150,26 +150,22 @@ namespace sogen::test
         };
     }
 
-    TEST_P(ElevatedTokenTest, GroupsIncludeAdministratorsOnlyWhenElevated)
+    TEST_P(ElevatedTokenTest, AdministratorsGroupIsEnabledOnlyWhenElevated)
     {
         const auto size = this->required_size(CURRENT_PROCESS_TOKEN, TokenGroups);
         ASSERT_EQ(STATUS_SUCCESS, this->query(CURRENT_PROCESS_TOKEN, TokenGroups, size));
 
         const auto groups = emulator_object<TOKEN_GROUPS64>{this->emu->memory, this->storage + 0x100}.read();
-        ASSERT_EQ(this->elevated() ? 3u : 2u, groups.GroupCount);
-
-        if (!this->elevated())
-        {
-            return;
-        }
+        ASSERT_EQ(3u, groups.GroupCount);
 
         const auto administrators =
             emulator_object<SID_AND_ATTRIBUTES64>{this->emu->memory,
                                                   this->storage + 0x100 + sizeof(TOKEN_GROUPS64) + sizeof(SID_AND_ATTRIBUTES64)}
                 .read();
 
-        // SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED | SE_GROUP_OWNER
-        EXPECT_EQ(0xFu, administrators.Attributes);
+        // elevated: SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED | SE_GROUP_OWNER;
+        // filtered: SE_GROUP_USE_FOR_DENY_ONLY
+        EXPECT_EQ(this->elevated() ? 0xFu : 0x10u, administrators.Attributes);
 
         std::array<uint8_t, administrators_sid.size()> read_sid{};
         this->emu->memory.read_memory(administrators.Sid, read_sid.data(), read_sid.size());
@@ -180,7 +176,7 @@ namespace sogen::test
     {
         ASSERT_EQ(STATUS_SUCCESS, this->query(CURRENT_PROCESS_TOKEN, TokenStatistics, sizeof(TOKEN_STATISTICS)));
         const auto stats = emulator_object<TOKEN_STATISTICS>{this->emu->memory, this->storage + 0x100}.read();
-        EXPECT_EQ(this->elevated() ? 3u : 2u, stats.GroupCount);
+        EXPECT_EQ(3u, stats.GroupCount);
     }
 
     TEST_P(ElevatedTokenTest, AdministratorsMembershipFollowsTheElevatedFlag)

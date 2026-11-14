@@ -18,6 +18,7 @@ namespace sogen
 
             // Windows 11 26200 answers classes up to 0x3A, past the last one TOKEN_INFORMATION_CLASS names.
             constexpr ULONG last_token_information_class = 0x3A;
+            constexpr NTSTATUS status_no_such_logon_session = static_cast<NTSTATUS>(0xC000005F);
 
             constexpr std::array<uint8_t, 12> interactive_sid = {
                 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x04, 0x00, 0x00, 0x00,
@@ -35,16 +36,18 @@ namespace sogen
             {
                 constexpr ULONG se_group_default = 0x7; // SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED
                 constexpr ULONG se_group_owner = 0x8;
+                constexpr ULONG se_group_use_for_deny_only = 0x10;
 
                 std::vector<token_group> groups{
                     token_group{.sid = sid, .attributes = 0},
                     token_group{.sid = interactive_sid, .attributes = se_group_default},
                 };
 
-                if (c.win_emu.runs_elevated())
-                {
-                    groups.push_back(token_group{.sid = administrators_sid, .attributes = se_group_default | se_group_owner});
-                }
+                // The user is a member of Administrators, as the first account of a Windows 11 install is. With UAC the
+                // non-elevated (filtered) token keeps that group for deny only; the elevated token has it enabled.
+                groups.push_back(token_group{.sid = administrators_sid,
+                                             .attributes = c.win_emu.runs_elevated() ? se_group_default | se_group_owner
+                                                                                     : se_group_use_for_deny_only});
 
                 return groups;
             }
@@ -444,10 +447,18 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                // TokenElevationTypeDefault: no UAC split token, as for the built-in Administrator (RID 500) the token
-                // belongs to.
-                emulator_object<ULONG>{c.emu, token_information}.write(1);
+                // A UAC split token, as an administrator member's on Windows 11 has: TokenElevationTypeFull (2) for the
+                // elevated token, TokenElevationTypeLimited (3) for the filtered one. The anonymous token has no split
+                // (TokenElevationTypeDefault, 1).
+                emulator_object<ULONG>{c.emu, token_information}.write(anonymous ? 1u : (c.win_emu.runs_elevated() ? 2u : 3u));
                 return STATUS_SUCCESS;
+            }
+
+            if (token_information_class == TokenLinkedToken)
+            {
+                // The other half of the split token is not modelled; answering, rather than stopping the emulation on an
+                // unknown class, lets a caller that only probes for it go on.
+                return status_no_such_logon_session;
             }
 
             if (token_information_class == TokenSandBoxInert || token_information_class == TokenHasRestrictions ||
