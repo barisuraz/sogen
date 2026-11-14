@@ -271,11 +271,11 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            // LsaLookuprGetUserName answers the user name alone in UserName (GetUserNameW returns it unchanged); the domain
+            // belongs in the separate DomainName out parameter, which this reply leaves empty.
             static NTSTATUS handle_get_user_name(windows_emulator& win_emu, utils::aligned_binary_writer& writer)
             {
-                const auto domain = registry_utils::get_account_domain(win_emu.registry);
-                const auto user = registry_utils::get_user_name(win_emu.registry);
-                const auto name = domain + u"\\" + user;
+                const auto name = registry_utils::get_user_name(win_emu.registry);
                 const auto length = static_cast<uint16_t>(name.size() * sizeof(char16_t));
 
                 writer.write(length);
