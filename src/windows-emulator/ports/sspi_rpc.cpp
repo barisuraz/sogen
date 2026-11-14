@@ -78,6 +78,17 @@ namespace sogen
                         }
                     }
 
+                    // The SSPI procedures themselves (the LPC call, credentials, contexts) have no 32-bit decoding here.
+                    // Handing them to the policy-lookup fallback answered the connect with that port's reply, and WOW64
+                    // sspicli then asked for package after package without end (a 32-bit WinHTTP or Schannel client hung
+                    // until its timeout). The connect is answered here with no packages, so sspicli knows at once that
+                    // there is no package to bind (SEC_E_SECPKG_NOT_FOUND) and the callers that only connect keep working;
+                    // the other SSPI procedures are refused.
+                    if (this->bound_interface() == k_sspi_rpc_interface && procedure != 15 && procedure_id != get_user_name_procedure)
+                    {
+                        return procedure_id == 0 ? handle_connect_rpc(win_emu, c, writer, 0) : STATUS_NOT_SUPPORTED;
+                    }
+
                     auto fallback = create_lsa_policy_lookup_port();
                     return dynamic_cast<rpc_port&>(*fallback).handle_rpc(win_emu, procedure, c, writer, reply_handles);
                 }
@@ -857,23 +868,27 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
-            NTSTATUS handle_connect_rpc(windows_emulator& win_emu, const lpc_request_context& c, utils::aligned_binary_writer& writer)
+            NTSTATUS handle_connect_rpc(windows_emulator& win_emu, const lpc_request_context& c, utils::aligned_binary_writer& writer,
+                                        const size_t package_count = k_package_names.size())
             {
+                // a null client name referent (pointer-sized) and the mode: 12 bytes from a 64-bit caller, 8 from a 32-bit one
+                const size_t pointer_size = writer.pointer_size() == utils::aligned_binary_writer::pointer_size_32 ? 4 : 8;
                 uint64_t client_name_referent{};
                 uint32_t mode{};
-                if (c.send_buffer_length != 12 || c.send_buffer == 0)
+                if (c.send_buffer_length != pointer_size + 4 || c.send_buffer == 0)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                client_name_referent = win_emu.emu().read_memory<uint64_t>(c.send_buffer);
-                mode = win_emu.emu().read_memory<uint32_t>(c.send_buffer + 8);
+                client_name_referent = pointer_size == 4 ? win_emu.emu().read_memory<uint32_t>(c.send_buffer)
+                                                         : win_emu.emu().read_memory<uint64_t>(c.send_buffer);
+                mode = win_emu.emu().read_memory<uint32_t>(c.send_buffer + pointer_size);
                 if (client_name_referent != 0 || mode != 2)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
 
                 writer.write<int32_t>(0);
-                writer.write<int32_t>(static_cast<int32_t>(k_package_names.size())); // packages the client may bind
+                writer.write<int32_t>(static_cast<int32_t>(package_count)); // packages the client may bind
                 writer.write<uint32_t>(0);
                 writer.write(k_sspi_context_uuid.data(), k_sspi_context_uuid.size(), 1);
                 writer.align_to(sizeof(uint32_t));
