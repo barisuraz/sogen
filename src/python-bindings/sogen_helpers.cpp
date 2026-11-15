@@ -34,6 +34,8 @@ namespace sogen::py
             return "breakpoint";
         case stop_reason::watchpoint:
             return "watchpoint";
+        case stop_reason::exception_delivery_failed:
+            return "exception_delivery_failed";
         }
 
         return "unknown";

@@ -211,6 +211,31 @@ namespace sogen
             });
         }
 
+        // KiDispatchException ends the process with the exception's own status when it cannot put the dispatcher's
+        // frame on the user stack (a stack that ran out, a stack pointer that points nowhere). The run ends the same
+        // way, as a guest crash with what is known about it, instead of the backend's memory error leaving start().
+        void end_process_on_undeliverable_exception(windows_emulator& win_emu, const emulator_thread& thread,
+                                                    const exception_record& record, const CONTEXT64& ctx, const char* reason)
+        {
+            // Only these carry the faulting address as their second parameter.
+            const auto code = static_cast<NTSTATUS>(record.ExceptionCode);
+            const auto has_address = record.NumberParameters >= 2 && (code == STATUS_ACCESS_VIOLATION ||
+                                                                      code == STATUS_GUARD_PAGE_VIOLATION || code == STATUS_STACK_OVERFLOW);
+
+            std::array<char, 320> detail{};
+            std::snprintf(detail.data(), detail.size(),
+                          "exception 0x%08X at ip 0x%llx (fault address 0x%llx, tid %u) could not be delivered: writing the "
+                          "exception dispatcher's frame below sp 0x%llx failed (%s)",
+                          static_cast<unsigned int>(record.ExceptionCode), static_cast<unsigned long long>(record.ExceptionAddress),
+                          static_cast<unsigned long long>(has_address ? record.ExceptionInformation[1] : 0),
+                          static_cast<unsigned int>(thread.id), static_cast<unsigned long long>(ctx.Rsp), reason);
+
+            win_emu.log.error("%s\n", detail.data());
+            win_emu.process.exit_status = static_cast<NTSTATUS>(record.ExceptionCode);
+            win_emu.record_stop(stop_reason::exception_delivery_failed, detail.data());
+            win_emu.stop();
+        }
+
     }
 
     WOW64_CONTEXT make_wow64_context(const CONTEXT64& ctx)
@@ -404,12 +429,19 @@ namespace sogen
             }
         }
 
-        sync_wow64_cpu_reserved_context(win_emu, cpu, thread, ctx);
+        try
+        {
+            sync_wow64_cpu_reserved_context(win_emu, cpu, thread, ctx);
 
-        EMU_EXCEPTION_POINTERS<EmulatorTraits<Emu64>> pointers{};
-        pointers.ContextRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&ctx);
-        pointers.ExceptionRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&record);
-        dispatch_exception_pointers(cpu, thread, win_emu.process.ki_user_exception_dispatcher, pointers);
+            EMU_EXCEPTION_POINTERS<EmulatorTraits<Emu64>> pointers{};
+            pointers.ContextRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&ctx);
+            pointers.ExceptionRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&record);
+            dispatch_exception_pointers(cpu, thread, win_emu.process.ki_user_exception_dispatcher, pointers);
+        }
+        catch (const std::exception& e)
+        {
+            end_process_on_undeliverable_exception(win_emu, thread, record, ctx, e.what());
+        }
     }
 
     bool report_exception_to_debugger(windows_emulator& win_emu, vcpu_context& vcpu, const exception_record& record,

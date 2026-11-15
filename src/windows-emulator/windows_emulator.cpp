@@ -1677,6 +1677,13 @@ namespace sogen
                 dispatch_access_violation(*this, vcpu, address, operation);
             }
 
+            // An exception that could not be delivered has ended the run. The access must not be carried out again:
+            // a backend that retries it reports the same violation as its own error.
+            if (this->last_stop_reason_ == stop_reason::exception_delivery_failed)
+            {
+                return memory_violation_continuation::restart;
+            }
+
             return memory_violation_continuation::resume;
         });
 

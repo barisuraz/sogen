@@ -18,5 +18,6 @@ namespace sogen
         backend_error,
         breakpoint,
         watchpoint,
+        exception_delivery_failed,
     };
 }
