@@ -13,6 +13,75 @@ namespace sogen
     {
         namespace
         {
+            // An image page stays write-copy (shared with the file) until it is written. Without write tracking, a
+            // protect to PAGE_READWRITE or PAGE_EXECUTE_READWRITE stands for the write that follows it; any other value,
+            // PAGE_WRITECOPY and PAGE_EXECUTE_WRITECOPY included, leaves each page as shared or private as it was, so a
+            // private page asked for write-copy reports PAGE_READWRITE / PAGE_EXECUTE_READWRITE, as on Windows.
+            bool protect_image_memory(memory_manager& memory, const uint64_t address, const uint64_t length, const uint32_t nt_protection,
+                                      const nt_memory_permission requested, nt_memory_permission& old_protection)
+            {
+                const auto base_protection = nt_protection & 0xFF;
+                const auto makes_private = base_protection == PAGE_READWRITE || base_protection == PAGE_EXECUTE_READWRITE;
+                const auto end = address + length;
+
+                const auto first = memory.get_region_info(address);
+                if (first.allocation_base + first.allocation_length < end)
+                {
+                    throw std::runtime_error("Cross region protect not supported yet!");
+                }
+
+                bool have_old = false;
+                for (auto current = address; current < end;)
+                {
+                    const auto info = memory.get_region_info(current);
+                    const auto piece_end = std::min(end, info.start + info.length);
+                    const auto shared = !makes_private && info.permissions.is_write_copy();
+                    const auto permission = shared ? requested | memory_permission_ext::write_copy : requested;
+
+                    nt_memory_permission piece_old{};
+                    if (!memory.protect_memory(current, static_cast<size_t>(piece_end - current), permission, &piece_old))
+                    {
+                        return false;
+                    }
+
+                    if (!have_old && info.is_committed)
+                    {
+                        old_protection = piece_old;
+                        have_old = true;
+                    }
+
+                    current = piece_end;
+                }
+
+                return true;
+            }
+
+            // Like Windows, report a run of pages with the same state and protection as one region: image pages that
+            // differ only in being shared with the file and are not writable report the same protection.
+            region_info get_reported_region_info(memory_manager& memory, const uint64_t address)
+            {
+                auto info = memory.get_region_info(address);
+                if (!info.is_committed)
+                {
+                    return info;
+                }
+
+                const auto protection = map_emulator_to_nt_protection(info.permissions);
+                const auto allocation_end = info.allocation_base + info.allocation_length;
+                while (info.start + info.length < allocation_end)
+                {
+                    const auto next = memory.get_region_info(info.start + info.length);
+                    if (!next.is_committed || map_emulator_to_nt_protection(next.permissions) != protection)
+                    {
+                        break;
+                    }
+
+                    info.length += next.length;
+                }
+
+                return info;
+            }
+
             struct allocation_address_requirements
             {
                 uint64_t lowest_address = MIN_ALLOCATION_ADDRESS;
@@ -358,7 +427,7 @@ namespace sogen
                 const emulator_object<EMU_MEMORY_BASIC_INFORMATION64> info{c.emu, memory_information};
 
                 info.access([&](EMU_MEMORY_BASIC_INFORMATION64& image_info) {
-                    const auto region_info = c.win_emu.memory.get_region_info(base_address);
+                    const auto region_info = get_reported_region_info(c.win_emu.memory, base_address);
 
                     assert(!region_info.is_committed || region_info.is_reserved);
                     const auto state = region_info.is_reserved ? MEM_RESERVE : MEM_FREE;
@@ -551,19 +620,14 @@ namespace sogen
 
             nt_memory_permission old_protection_value{};
 
-            // PAGE_WRITECOPY and PAGE_EXECUTE_WRITECOPY keep an image page write-copy; every other value ends it, as the
-            // write that follows a protect to a writable value does on Windows.
-            auto new_protection = *requested_protection;
-            const auto is_image = c.win_emu.memory.get_region_kind(aligned_start) == memory_region_kind::section_image;
-            if (is_image && is_nt_write_copy_protection(protection))
-            {
-                new_protection = new_protection | memory_permission_ext::write_copy;
-            }
-
             try
             {
-                if (!c.win_emu.memory.protect_memory(aligned_start, static_cast<size_t>(aligned_length), new_protection,
-                                                     &old_protection_value))
+                const auto is_image = c.win_emu.memory.get_region_kind(aligned_start) == memory_region_kind::section_image;
+                const auto protected_ok = is_image ? protect_image_memory(c.win_emu.memory, aligned_start, aligned_length, protection,
+                                                                          *requested_protection, old_protection_value)
+                                                   : c.win_emu.memory.protect_memory(aligned_start, static_cast<size_t>(aligned_length),
+                                                                                     *requested_protection, &old_protection_value);
+                if (!protected_ok)
                 {
                     return STATUS_CONFLICTING_ADDRESSES;
                 }
@@ -1207,7 +1271,7 @@ namespace sogen
 
     process_memory_region describe_memory_region(windows_emulator& win_emu, const uint64_t address)
     {
-        const auto region_info = win_emu.memory.get_region_info(address);
+        const auto region_info = syscalls::get_reported_region_info(win_emu.memory, address);
         const auto state = region_info.is_reserved ? MEM_RESERVE : MEM_FREE;
 
         process_memory_region region{

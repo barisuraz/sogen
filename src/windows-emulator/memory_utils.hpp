@@ -131,10 +131,4 @@ namespace sogen
         return permission.is_guarded() ? protection | PAGE_GUARD : protection;
     }
 
-    inline bool is_nt_write_copy_protection(const uint32_t nt_protection)
-    {
-        const auto base_protection = nt_protection & 0xFF;
-        return base_protection == PAGE_WRITECOPY || base_protection == PAGE_EXECUTE_WRITECOPY;
-    }
-
 } // namespace sogen

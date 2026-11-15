@@ -8,8 +8,8 @@ namespace sogen
     {
         none = 0,
         guard = 1 << 0,
-        // A writable page of an image that is still shared with the file (PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY).
-        // Only what the guest is told: the page is mapped writable.
+        // A page of an image that is still shared with the file; a writable one reports PAGE_WRITECOPY /
+        // PAGE_EXECUTE_WRITECOPY. Only what the guest is told: the backends map the page as before.
         write_copy = 1 << 1,
     };
 

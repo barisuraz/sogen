@@ -592,18 +592,17 @@ namespace sogen
 
         bool protect_module_memory(memory_manager& memory, const mapped_module& binary, const size_t headers_size)
         {
-            if (!memory.protect_memory(binary.image_base, headers_size, memory_permission::read))
+            // Every page of an image starts out shared with the file (write_copy): the writable ones report
+            // PAGE_WRITECOPY or PAGE_EXECUTE_WRITECOPY until they are written.
+            if (!memory.protect_memory(binary.image_base, headers_size,
+                                       nt_memory_permission{memory_permission::read, memory_permission_ext::write_copy}))
             {
                 return false;
             }
 
             for (const auto& section : binary.sections)
             {
-                // Windows maps a writable image section copy-on-write: its pages report PAGE_WRITECOPY or
-                // PAGE_EXECUTE_WRITECOPY until they are written or protected.
-                const auto writable = is_writable(section.region.permissions);
-                const nt_memory_permission permissions{section.region.permissions,
-                                                       writable ? memory_permission_ext::write_copy : memory_permission_ext::none};
+                const nt_memory_permission permissions{section.region.permissions, memory_permission_ext::write_copy};
                 if (!memory.protect_memory(section.region.start, section.region.length, permissions, nullptr))
                 {
                     return false;
