@@ -2279,17 +2279,21 @@ namespace sogen::kvm
                     return this->handle_instruction_hook(x86_hookable_instructions::rdtscp, 3);
                 }
 
-                if (opcode[0] == int3_opcode)
+                const bool is_breakpoint = opcode[0] == int3_opcode;
+                const bool is_invalid = opcode[0] == std::byte{0x0F} && opcode[1] == std::byte{0x0B};
+                if (!is_breakpoint && !is_invalid)
                 {
-                    return this->handle_breakpoint_instruction();
+                    return false;
                 }
 
-                if (opcode[0] == std::byte{0x0F} && opcode[1] == std::byte{0x0B})
-                {
-                    return this->handle_invalid_instruction_hook();
-                }
+                // The CPU may already have started on this int3 or ud2: when the delivery of its exception was interrupted
+                // (a stop signal, a fault on the way to the stub) the exception stays queued in KVM, with RIP still on the
+                // instruction, and is delivered at the next entry. The instruction is reported from here, so the queued
+                // copy has to go, or the guest gets the exception a second time at wherever this dispatch moves RIP.
+                // KVM_GET_VCPU_EVENTS does not show a queued software exception (int3), so it is dropped unseen.
+                this->clear_pending_exception_state();
 
-                return false;
+                return is_breakpoint ? this->handle_breakpoint_instruction() : this->handle_invalid_instruction_hook();
             }
 
             bool handle_breakpoint_instruction()
