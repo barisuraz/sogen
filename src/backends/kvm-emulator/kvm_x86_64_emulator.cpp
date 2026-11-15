@@ -1368,6 +1368,57 @@ namespace sogen::kvm
                 return true;
             }
 
+            // Projects a page's protection into its PTE (present, writable), so that an access the page does not allow
+            // raises a page fault in the guest: the CPU then reports the faulting instruction, the address and the kind
+            // of access exactly, and nothing of the instruction has been carried out. With the protection only in the
+            // memslots, such an access came back as KVM_EXIT_MMIO in the middle of KVM's emulation of the instruction
+            // (a write already done with its registers, a read completed by the next KVM_RUN), which no exception
+            // dispatch can be built on. MMIO pages keep a present, writable PTE: their writes must reach the callback.
+            // Taking a right away from a PTE the TLB may cache needs a guest TLB flush.
+            void sync_page_table_protection(const uint64_t page_address, const memory_permission permissions)
+            {
+                auto* entry = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_address);
+                if (entry == nullptr || (*entry & detail::page_table_entry_address_mask) == 0)
+                {
+                    return;
+                }
+
+                const auto old_entry = *entry;
+                auto new_entry = old_entry & ~(detail::page_table_entry_present | detail::page_table_entry_writable);
+                if (permissions != memory_permission::none)
+                {
+                    new_entry |= detail::page_table_entry_present;
+                    if ((permissions & memory_permission::write) != memory_permission::none)
+                    {
+                        new_entry |= detail::page_table_entry_writable;
+                    }
+                }
+
+                if (new_entry == old_entry)
+                {
+                    return;
+                }
+
+                *entry = new_entry;
+                if ((old_entry & ~new_entry & (detail::page_table_entry_present | detail::page_table_entry_writable)) != 0)
+                {
+                    this->guest_tlb_flush_pending_ = true;
+                }
+            }
+
+            bool is_mmio_page(const uint64_t page_address) const
+            {
+                for (const auto& [base, region] : this->mmio_regions_)
+                {
+                    if (page_address >= base && page_address - base < region.size)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
             // KVM has no "flush the guest TLB" ioctl. Changing CR4 through KVM_SET_SREGS resets the vCPU's MMU context,
             // and loading the new root flushes the TLB entries tagged for this guest (architecturally, toggling CR4.PGE
             // flushes the whole TLB). Toggle it and restore it, so the guest-visible CR4 is unchanged.
@@ -1495,6 +1546,7 @@ namespace sogen::kvm
                         page->permissions = permissions;
                         page->execution_trap = false;
                         this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                        this->sync_page_table_protection(guest_address, permissions);
                     }
 
                     this->rebuild_mappings();
@@ -1520,6 +1572,7 @@ namespace sogen::kvm
                     page->permissions = permissions;
                     page->execution_trap = false;
                     this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    this->sync_page_table_protection(guest_address, permissions);
                 }
 
                 this->rebuild_mappings();
@@ -1558,6 +1611,7 @@ namespace sogen::kvm
                     page->host_page = host_base + offset;
                     page->permissions = permissions;
                     this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    this->sync_page_table_protection(guest_address, permissions);
                 }
 
                 this->rebuild_mappings();
@@ -1595,6 +1649,8 @@ namespace sogen::kvm
                     {
                         this->gpa_pages_.erase(*entry->second->physical_page);
                     }
+                    // Freed memory faults like memory that was never mapped.
+                    this->sync_page_table_protection(address + offset, memory_permission::none);
                     this->mapped_pages_.erase(entry);
                 }
 
@@ -1656,6 +1712,11 @@ namespace sogen::kvm
                     {
                         this->set_page_no_execute(address + offset, false);
                         page.execution_trap = false;
+                    }
+
+                    if (present && !this->is_mmio_page(address + offset))
+                    {
+                        this->sync_page_table_protection(address + offset, permissions);
                     }
                 }
 
@@ -2421,8 +2482,31 @@ namespace sogen::kvm
                 if (exception == 14 && !this->memory_violation_hooks_.empty())
                 {
                     const auto fault_address = this->reg<uint64_t>(x86_register::cr2);
-                    const auto operation = (error_code & 0x2) ? memory_operation::write : memory_operation::read;
-                    const auto type = (error_code & 0x1) ? memory_violation_type::protection : memory_violation_type::unmapped;
+                    const auto operation = (error_code & page_fault_instruction_fetch) ? memory_operation::exec
+                                           : (error_code & 0x2)                        ? memory_operation::write
+                                                                                       : memory_operation::read;
+
+                    // A fault on an access the page allows by now comes from a translation the TLB still holds (a PTE
+                    // that got a right back needs no flush, but the CPU may fault on the old one once). Flush and run
+                    // the instruction again; a second fault at the same place is passed on.
+                    const auto fault_ip = this->read_instruction_pointer();
+                    const bool is_fetch = operation == memory_operation::exec;
+                    if (!is_fetch && this->maps_page_for(fault_address, operation) &&
+                        (this->retried_fault_address_ != fault_address || this->retried_fault_ip_ != fault_ip))
+                    {
+                        this->retried_fault_address_ = fault_address;
+                        this->retried_fault_ip_ = fault_ip;
+                        this->guest_tlb_flush_pending_ = true;
+                        return true;
+                    }
+
+                    this->retried_fault_address_ = ~uint64_t{0};
+
+                    // A committed page that forbids the access is a protection violation, also when its PTE is not present.
+                    const auto mapped = this->mapped_pages_.find(detail::align_down_to_page(fault_address));
+                    const bool is_mapped = mapped != this->mapped_pages_.end() && mapped->second && mapped->second->host_page != nullptr;
+                    const auto type =
+                        ((error_code & 0x1) || is_mapped) ? memory_violation_type::protection : memory_violation_type::unmapped;
                     for (auto& [_, hook] : this->memory_violation_hooks_)
                     {
                         const auto result = hook(*this, fault_address, 1, operation, type);
@@ -3151,6 +3235,8 @@ namespace sogen::kvm
             bool single_step_ = false;
             execution_trap_callback execution_trap_callback_{};
             bool guest_tlb_flush_pending_ = false;
+            uint64_t retried_fault_address_ = ~uint64_t{0};
+            uint64_t retried_fault_ip_ = 0;
             uint64_t guest_tlb_flushes_ = 0;
         };
 
