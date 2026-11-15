@@ -1674,6 +1674,14 @@ namespace sogen
                 }
 
                 this->callbacks.on_memory_violate(address, size, operation, type);
+
+                // A fetch that faults is the fault of the instruction at that address (a call or jump to unmapped
+                // memory), not of the last instruction that ran: the exception names the target, as the CPU does.
+                if (operation == memory_operation::exec && this->uses_instruction_precision())
+                {
+                    vcpu.thread().current_ip = address;
+                }
+
                 dispatch_access_violation(*this, vcpu, address, operation);
             }
 
