@@ -350,6 +350,17 @@ namespace sogen
         ctx.ContextFlags = CONTEXT64_ALL;
         cpu_context::save(cpu, ctx);
 
+        // On Windows the floating-point part of a CONTEXT holds MXCSR and XMM0-15 as well. The dispatcher's unwinder
+        // and WOW64 take them from this record, so zeros here come back as the thread's SSE state when a handler
+        // continues or unwinds.
+        ctx.MxCsr = cpu.reg<uint32_t>(x86_register::mxcsr);
+        ctx.FltSave.MxCsr = ctx.MxCsr;
+        for (int i = 0; i < 16; ++i)
+        {
+            const auto reg = static_cast<x86_register>(static_cast<int>(x86_register::xmm0) + i);
+            (&ctx.Xmm0)[i] = cpu.reg<M128A>(reg);
+        }
+
         // A single step is a trap: it is raised after the instruction, which current_ip still names.
         ctx.Rip = win_emu.uses_instruction_precision() && status != STATUS_SINGLE_STEP //
                       ? thread.current_ip
