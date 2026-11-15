@@ -423,6 +423,11 @@ namespace sogen::kvm
         // x87 + SSE + AVX state. uint32_t keeps it 4-byte aligned for the ioctl copy.
         using xsave_area = std::array<uint32_t, 1024>;
 
+        // MXCSR in the FXSAVE layout that starts every XSAVE image, and the bits of it that exist.
+        constexpr size_t xsave_mxcsr_offset = 24;
+        constexpr uint32_t mxcsr_valid_bits = 0xFFFF;
+        constexpr size_t xsave_header_offset = 512;
+
         // Every exception reaches its stub through IST1, so all threads share one exception stack page. A thread
         // stopped between the exception delivery and the stub's HLT exit, or inside the IRETQ trampoline, resumes
         // from the frame on that page; another thread's exception would overwrite it in the meantime. The top of
@@ -806,8 +811,11 @@ namespace sogen::kvm
                     return size;
                 }
                 case register_kind::xmm_control: {
-                    const auto fpu = this->get_fpu();
-                    std::memcpy(value, &fpu.mxcsr, (std::min)(size, sizeof(fpu.mxcsr)));
+                    // Not kvm_fpu::mxcsr: KVM_GET_FPU never fills it and KVM_SET_FPU ignores it. MXCSR lives in the
+                    // legacy (FXSAVE) area at the start of the XSAVE image.
+                    const auto xsave = this->get_xsave();
+                    std::memcpy(value, reinterpret_cast<const std::byte*>(xsave.data()) + xsave_mxcsr_offset,
+                                (std::min)(size, sizeof(uint32_t)));
                     return size;
                 }
                 case register_kind::reg128: {
@@ -969,9 +977,21 @@ namespace sogen::kvm
                     return size;
                 }
                 case register_kind::xmm_control: {
-                    auto fpu = this->get_fpu();
-                    std::memcpy(&fpu.mxcsr, value, (std::min)(size, sizeof(fpu.mxcsr)));
-                    this->set_fpu(fpu);
+                    uint32_t mxcsr = 0;
+                    std::memcpy(&mxcsr, value, (std::min)(size, sizeof(mxcsr)));
+                    // KVM_SET_XSAVE refuses an image whose MXCSR has reserved bits set.
+                    mxcsr &= mxcsr_valid_bits;
+                    auto xsave = this->get_xsave();
+                    auto* const image = reinterpret_cast<std::byte*>(xsave.data());
+                    std::memcpy(image + xsave_mxcsr_offset, &mxcsr, sizeof(mxcsr));
+                    // MXCSR is only taken from an image that marks the SSE state as present (XSTATE_BV bit 1).
+                    // KVM_GET_XSAVE fills a component it reports as absent with its initial values, so marking it
+                    // present changes nothing else.
+                    uint64_t xstate_bv = 0;
+                    std::memcpy(&xstate_bv, image + xsave_header_offset, sizeof(xstate_bv));
+                    xstate_bv |= xcr0_x87_sse;
+                    std::memcpy(image + xsave_header_offset, &xstate_bv, sizeof(xstate_bv));
+                    this->set_xsave(xsave);
                     return size;
                 }
                 case register_kind::reg128: {
