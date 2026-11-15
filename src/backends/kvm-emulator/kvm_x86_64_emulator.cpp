@@ -2490,11 +2490,14 @@ namespace sogen::kvm
                 this->set_regs(regs);
 
                 auto sregs = this->get_sregs();
-                if (!compat_mode)
-                {
-                    sregs.cs = make_segment(static_cast<uint16_t>(frame.cs), true, (frame.cs & 3) == 3);
-                    sregs.ss = make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3) == 3);
-                }
+                // The stub's own CPL0 segments, needed again for the IRETQ trampoline below.
+                const auto stub_cs = sregs.cs;
+                const auto stub_ss = sregs.ss;
+                // The handlers must see the faulting context's CS and SS, in compatibility mode too: the exception
+                // dispatch reads CS to tell a 32-bit (WOW64) fault from a 64-bit one and stores both in the CONTEXT.
+                // With the stub's selectors left in place a 32-bit fault was dispatched as a 64-bit one.
+                sregs.cs = make_segment(static_cast<uint16_t>(frame.cs), true, (frame.cs & 3) == 3);
+                sregs.ss = make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3) == 3);
                 // Refresh DS/ES from their selectors too. A 64-bit `mov ds` on this host can leave a G=0
                 // (1 MB) cached descriptor; once compatibility mode (WOW64) enforces the limit, a data access
                 // above 1 MB faults. The CPU does not save DS/ES in the exception frame, so rebuild them from
@@ -2515,21 +2518,29 @@ namespace sogen::kvm
                     return false;
                 }
 
-                if (compat_mode)
+                // The handlers may have left another context behind (a thread switch, a context set by the guest), so
+                // the way back is chosen from the state they left, not from the faulting frame. A context that is in
+                // 64-bit mode, or one parked inside this trampoline, resumes from its registers as they are.
+                auto resumed_sregs = this->get_sregs();
+                if (compat_mode && resumed_sregs.cs.l == 0 && resumed_sregs.cs.dpl == 3)
                 {
                     // Re-arm the exception frame with the (possibly handler-adjusted) register state and return
                     // through the CPL0 IRETQ trampoline, which loads CS from the GDT and switches the vCPU back
-                    // into 32-bit compatibility mode. CS/SS stay at the kernel stub segments so the trampoline
+                    // into 32-bit compatibility mode. CS/SS go back to the kernel stub segments so the trampoline
                     // runs at CPL0; the IRETQ transitions to the CPL3 user context. DS/ES (set above) persist.
                     const auto resumed = this->get_regs();
                     const exception_frame iret_frame{
                         .rip = resumed.rip,
-                        .cs = frame.cs,
+                        .cs = resumed_sregs.cs.selector,
                         .rflags = resumed.rflags,
                         .rsp = resumed.rsp,
-                        .ss = frame.ss,
+                        .ss = resumed_sregs.ss.selector,
                     };
                     this->write_memory(frame_address, &iret_frame, sizeof(iret_frame));
+
+                    resumed_sregs.cs = stub_cs;
+                    resumed_sregs.ss = stub_ss;
+                    this->set_sregs(resumed_sregs);
 
                     auto trampoline = resumed;
                     trampoline.rsp = frame_address;
