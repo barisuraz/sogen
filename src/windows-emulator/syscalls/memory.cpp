@@ -551,9 +551,18 @@ namespace sogen
 
             nt_memory_permission old_protection_value{};
 
+            // PAGE_WRITECOPY and PAGE_EXECUTE_WRITECOPY keep an image page write-copy; every other value ends it, as the
+            // write that follows a protect to a writable value does on Windows.
+            auto new_protection = *requested_protection;
+            const auto is_image = c.win_emu.memory.get_region_kind(aligned_start) == memory_region_kind::section_image;
+            if (is_image && is_nt_write_copy_protection(protection))
+            {
+                new_protection = new_protection | memory_permission_ext::write_copy;
+            }
+
             try
             {
-                if (!c.win_emu.memory.protect_memory(aligned_start, static_cast<size_t>(aligned_length), *requested_protection,
+                if (!c.win_emu.memory.protect_memory(aligned_start, static_cast<size_t>(aligned_length), new_protection,
                                                      &old_protection_value))
                 {
                     return STATUS_CONFLICTING_ADDRESSES;

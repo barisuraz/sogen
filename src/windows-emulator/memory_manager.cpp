@@ -1476,6 +1476,11 @@ namespace sogen
         result.allocation_base = entry->first;
         result.allocation_length = reserved_region.length;
         result.initial_permissions = reserved_region.initial_permission;
+        if (reserved_region.kind == memory_region_kind::section_image)
+        {
+            // An image view's allocation protection is PAGE_EXECUTE_WRITECOPY, whatever its sections ask for.
+            result.initial_permissions = nt_memory_permission{memory_permission::all, memory_permission_ext::write_copy};
+        }
         result.kind = reserved_region.kind;
         result.start = page_align_down(address);
         result.length = static_cast<size_t>(reserved_end - result.start);

@@ -115,8 +115,26 @@ namespace sogen
 
     inline uint32_t map_emulator_to_nt_protection(const nt_memory_permission permission)
     {
-        const auto protection = map_emulator_to_nt_protection(permission.common);
+        auto protection = map_emulator_to_nt_protection(permission.common);
+        if (permission.is_write_copy())
+        {
+            if (protection == PAGE_READWRITE)
+            {
+                protection = PAGE_WRITECOPY;
+            }
+            else if (protection == PAGE_EXECUTE_READWRITE)
+            {
+                protection = PAGE_EXECUTE_WRITECOPY;
+            }
+        }
+
         return permission.is_guarded() ? protection | PAGE_GUARD : protection;
+    }
+
+    inline bool is_nt_write_copy_protection(const uint32_t nt_protection)
+    {
+        const auto base_protection = nt_protection & 0xFF;
+        return base_protection == PAGE_WRITECOPY || base_protection == PAGE_EXECUTE_WRITECOPY;
     }
 
 } // namespace sogen

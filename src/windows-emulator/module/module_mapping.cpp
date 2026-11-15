@@ -599,7 +599,12 @@ namespace sogen
 
             for (const auto& section : binary.sections)
             {
-                if (!memory.protect_memory(section.region.start, section.region.length, section.region.permissions, nullptr))
+                // Windows maps a writable image section copy-on-write: its pages report PAGE_WRITECOPY or
+                // PAGE_EXECUTE_WRITECOPY until they are written or protected.
+                const auto writable = is_writable(section.region.permissions);
+                const nt_memory_permission permissions{section.region.permissions,
+                                                       writable ? memory_permission_ext::write_copy : memory_permission_ext::none};
+                if (!memory.protect_memory(section.region.start, section.region.length, permissions, nullptr))
                 {
                     return false;
                 }
@@ -662,8 +667,9 @@ namespace sogen
                 collect_imports(binary, memory, optional_header);
 
                 // TODO: Make sure to match kernel allocation patterns to attain correct initial permissions!
+                constexpr nt_memory_permission one_region_permissions{memory_permission::all, memory_permission_ext::write_copy};
                 const auto protected_ok = mapped_as_one_region
-                                              ? memory.protect_memory(binary.image_base, image_size, memory_permission::all)
+                                              ? memory.protect_memory(binary.image_base, image_size, one_region_permissions)
                                               : protect_module_memory(memory, binary, headers_size);
                 if (!protected_ok)
                 {

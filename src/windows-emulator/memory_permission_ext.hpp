@@ -8,6 +8,9 @@ namespace sogen
     {
         none = 0,
         guard = 1 << 0,
+        // A writable page of an image that is still shared with the file (PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY).
+        // Only what the guest is told: the page is mapped writable.
+        write_copy = 1 << 1,
     };
 
     /*****************************************************************************
@@ -108,6 +111,11 @@ namespace sogen
         constexpr bool is_guarded() const
         {
             return (this->extended & memory_permission_ext::guard) == memory_permission_ext::guard;
+        }
+
+        constexpr bool is_write_copy() const
+        {
+            return (this->extended & memory_permission_ext::write_copy) == memory_permission_ext::write_copy;
         }
     };
 
