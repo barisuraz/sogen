@@ -111,14 +111,24 @@ namespace sogen
             const auto initial_sp = emu.reg(x86_register::rsp);
             const auto new_sp = align_down(initial_sp - allocation_size, 0x100);
 
-            const auto total_size = initial_sp - new_sp;
-            assert(total_size >= allocation_size);
+            assert(initial_sp - new_sp >= allocation_size);
+
+            const auto cs_selector = emu.reg<uint16_t>(x86_register::cs);
+            const auto bitness = segment_utils::get_segment_bitness(emu, cs_selector);
+            const auto is_32bit = bitness && *bitness == segment_utils::segment_bitness::bit32;
+
+            // A 32-bit fault enters the dispatcher through the heaven gate, which pushes 8 bytes in 32-bit mode and 40
+            // in 64-bit mode under the stack pointer it is given. They go under the frame, on the thread's own stack:
+            // on a stack shared by all threads, a thread preempted inside the gate found its far return address
+            // overwritten by another thread's pushes and faulted on the return.
+            constexpr uint64_t gate_scratch_size = 0x40;
+            const auto lowest_address = is_32bit ? new_sp - gate_scratch_size : new_sp;
 
             std::vector<uint8_t> zero_memory{};
-            zero_memory.resize(static_cast<size_t>(total_size), 0);
+            zero_memory.resize(static_cast<size_t>(initial_sp - lowest_address), 0);
 
-            thread.grow_stack_for_frame(new_sp, initial_sp);
-            emu.write_memory(new_sp, zero_memory.data(), zero_memory.size());
+            thread.grow_stack_for_frame(lowest_address, initial_sp);
+            emu.write_memory(lowest_address, zero_memory.data(), zero_memory.size());
 
             const emulator_object<CONTEXT64> context_record_obj{emu, new_sp};
             context_record_obj.write(*reinterpret_cast<CONTEXT64*>(pointers.ContextRecord));
@@ -142,10 +152,7 @@ namespace sogen
                 frame.eflags = record.EFlags;
             });
 
-            const auto cs_selector = emu.reg<uint16_t>(x86_register::cs);
-            const auto bitness = segment_utils::get_segment_bitness(emu, cs_selector);
-
-            if (!bitness || *bitness != segment_utils::segment_bitness::bit32)
+            if (!is_32bit)
             {
                 emu.reg(x86_register::rsp, new_sp);
                 emu.reg(x86_register::rip, dispatcher);
@@ -156,7 +163,7 @@ namespace sogen
             emu.reg(x86_register::rbx, new_sp);
             emu.reg(x86_register::rcx, static_cast<uint64_t>(wow64::heaven_gate::kUserCodeSelector));
             emu.reg(x86_register::rdx, static_cast<uint64_t>(wow64::heaven_gate::kUserStackSelector));
-            emu.reg(x86_register::rsp, wow64::heaven_gate::kStackTop);
+            emu.reg(x86_register::rsp, new_sp);
             emu.reg(x86_register::rip, wow64::heaven_gate::kCodeBase);
         }
 
