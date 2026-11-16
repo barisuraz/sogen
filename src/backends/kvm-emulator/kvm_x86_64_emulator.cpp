@@ -2266,24 +2266,52 @@ namespace sogen::kvm
                     return false;
                 }
 
+                // The bytes come from the host copy, which ignores page protection. An instruction the CPU could not
+                // fetch (a page without access, a freed page, a page armed for a first-execution trap) is left to
+                // KVM_RUN, which raises the page fault (or the trap) first.
+                const auto fetchable = [&](const uint64_t size) {
+                    for (auto page = detail::align_down_to_page(rip); page < rip + size; page += page_size)
+                    {
+                        const auto entry = this->mapped_pages_.find(page);
+                        if (entry == this->mapped_pages_.end() || !entry->second || entry->second->host_page == nullptr ||
+                            entry->second->permissions == memory_permission::none || entry->second->execution_trap)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                };
+
                 if (opcode[0] == std::byte{0x0F} && opcode[1] == std::byte{0xA2})
                 {
-                    return this->handle_instruction_hook(x86_hookable_instructions::cpuid, 2);
+                    return fetchable(2) && this->handle_instruction_hook(x86_hookable_instructions::cpuid, 2);
                 }
 
                 if (opcode[0] == std::byte{0x0F} && opcode[1] == std::byte{0x31})
                 {
-                    return this->handle_instruction_hook(x86_hookable_instructions::rdtsc, 2);
+                    return fetchable(2) && this->handle_instruction_hook(x86_hookable_instructions::rdtsc, 2);
                 }
 
                 if (opcode[0] == std::byte{0x0F} && opcode[1] == std::byte{0x01} && opcode[2] == std::byte{0xF9})
                 {
-                    return this->handle_instruction_hook(x86_hookable_instructions::rdtscp, 3);
+                    return fetchable(3) && this->handle_instruction_hook(x86_hookable_instructions::rdtscp, 3);
                 }
 
                 const bool is_breakpoint = opcode[0] == int3_opcode;
                 const bool is_invalid = opcode[0] == std::byte{0x0F} && opcode[1] == std::byte{0x0B};
-                if (!is_breakpoint && !is_invalid)
+                if ((!is_breakpoint && !is_invalid) || !fetchable(is_breakpoint ? 1 : 2))
+                {
+                    return false;
+                }
+
+                // A hardware exception KVM still holds (a single-step trap that ended on this instruction, a page
+                // fault) came first: KVM_RUN delivers it, and the instruction is looked at again afterwards.
+                kvm_vcpu_events events{};
+                if (::ioctl(this->vcpu_fd_.get(), KVM_GET_VCPU_EVENTS, &events) == 0 &&
+                    (events.exception.injected != 0 || events.exception.pending != 0) &&
+                    static_cast<uint32_t>(events.exception.nr) != breakpoint_interrupt &&
+                    static_cast<uint32_t>(events.exception.nr) != static_cast<uint32_t>(invalid_opcode_interrupt))
                 {
                     return false;
                 }
@@ -2292,7 +2320,8 @@ namespace sogen::kvm
                 // (a stop signal, a fault on the way to the stub) the exception stays queued in KVM, with RIP still on the
                 // instruction, and is delivered at the next entry. The instruction is reported from here, so the queued
                 // copy has to go, or the guest gets the exception a second time at wherever this dispatch moves RIP.
-                // KVM_GET_VCPU_EVENTS does not show a queued software exception (int3), so it is dropped unseen.
+                // KVM_GET_VCPU_EVENTS does not show a queued software exception (int3), so it is dropped unseen; what it
+                // does show is only this instruction's own #BP or #UD (checked above).
                 this->clear_pending_exception_state();
 
                 return is_breakpoint ? this->handle_breakpoint_instruction() : this->handle_invalid_instruction_hook();
