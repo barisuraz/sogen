@@ -1675,11 +1675,16 @@ namespace sogen
 
                 this->callbacks.on_memory_violate(address, size, operation, type);
 
-                // A fetch that faults is the fault of the instruction at that address (a call or jump to unmapped
-                // memory), not of the last instruction that ran: the exception names the target, as the CPU does.
+                // A fetch that faults is not the fault of the last instruction that ran (current_ip), but of code that
+                // has not run yet. The backend's instruction pointer says where that code starts: the target of a call
+                // or jump to unmapped memory, the first byte of an instruction that runs into the next page, or (unicorn
+                // translates a block before it runs any of it) the first instruction of a block that runs off the end
+                // of its page. The exception names it, so that a handler that continues runs that code again; the fault
+                // address is the fallback when the instruction pointer is not just below it.
                 if (operation == memory_operation::exec && this->uses_instruction_precision())
                 {
-                    vcpu.thread().current_ip = address;
+                    const auto ip = vcpu.cpu.read_instruction_pointer();
+                    vcpu.thread().current_ip = ip <= address && address - ip < 0x1000 ? ip : address;
                 }
 
                 dispatch_access_violation(*this, vcpu, address, operation);
