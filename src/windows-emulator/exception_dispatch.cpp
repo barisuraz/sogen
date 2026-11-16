@@ -95,7 +95,35 @@ namespace sogen
             uint64_t ss;
         };
 
-        void dispatch_exception_pointers(x86_64_cpu& emu, const emulator_thread& thread, const uint64_t dispatcher,
+        // The dispatcher's frame cannot be put on the user stack: the run ends as a guest crash (only this error does;
+        // any other error of the backend is the emulator's and leaves start() as before).
+        struct undeliverable_exception : std::runtime_error
+        {
+            using std::runtime_error::runtime_error;
+        };
+
+        // KiDispatchException probes the user stack for write access before it copies the frame there. The emulator's
+        // own memory writes ignore page protection, so the same check is made here: a stack pointer moved into
+        // read-only, no-access or free memory ends the process like a stack that ran out, instead of the frame being
+        // written over read-only pages. A guard page counts as writable (the kernel's access takes the guard off).
+        void ensure_frame_is_writable(memory_manager& memory, const uint64_t start, const uint64_t end)
+        {
+            for (auto address = page_align_down(start); address < end;)
+            {
+                const auto region = memory.get_region_info(address);
+                if (!region.is_committed || !is_writable(region.permissions.common) || region.length == 0)
+                {
+                    std::array<char, 96> reason{};
+                    std::snprintf(reason.data(), reason.size(), "the page at 0x%llx is %s",
+                                  static_cast<unsigned long long>(address), region.is_committed ? "not writable" : "not committed");
+                    throw undeliverable_exception(reason.data());
+                }
+
+                address = region.start + region.length;
+            }
+        }
+
+        void dispatch_exception_pointers(x86_64_cpu& emu, memory_manager& memory, const emulator_thread& thread, const uint64_t dispatcher,
                                          const EMU_EXCEPTION_POINTERS<EmulatorTraits<Emu64>> pointers)
         {
             constexpr auto mach_frame_size = 0x40;
@@ -108,7 +136,19 @@ namespace sogen
 
             const auto allocation_size = combined_size + mach_frame_size;
 
+            // A 32-bit fault enters the dispatcher through the heaven gate, which pushes 8 bytes in 32-bit mode and 40
+            // in 64-bit mode under the stack pointer it is given. They go under the frame, on the thread's own stack:
+            // on a stack shared by all threads, a thread preempted inside the gate found its far return address
+            // overwritten by another thread's pushes and faulted on the return.
+            constexpr uint64_t gate_scratch_size = 0x40;
+
             const auto initial_sp = emu.reg(x86_register::rsp);
+            // The frame goes below the stack pointer; one too close to 0 would wrap around to the top of the address space.
+            if (initial_sp < allocation_size + 0x100 + gate_scratch_size)
+            {
+                throw undeliverable_exception("the stack pointer is too low for the frame");
+            }
+
             const auto new_sp = align_down(initial_sp - allocation_size, 0x100);
 
             assert(initial_sp - new_sp >= allocation_size);
@@ -117,17 +157,13 @@ namespace sogen
             const auto bitness = segment_utils::get_segment_bitness(emu, cs_selector);
             const auto is_32bit = bitness && *bitness == segment_utils::segment_bitness::bit32;
 
-            // A 32-bit fault enters the dispatcher through the heaven gate, which pushes 8 bytes in 32-bit mode and 40
-            // in 64-bit mode under the stack pointer it is given. They go under the frame, on the thread's own stack:
-            // on a stack shared by all threads, a thread preempted inside the gate found its far return address
-            // overwritten by another thread's pushes and faulted on the return.
-            constexpr uint64_t gate_scratch_size = 0x40;
             const auto lowest_address = is_32bit ? new_sp - gate_scratch_size : new_sp;
 
             std::vector<uint8_t> zero_memory{};
             zero_memory.resize(static_cast<size_t>(initial_sp - lowest_address), 0);
 
             thread.grow_stack_for_frame(lowest_address, initial_sp);
+            ensure_frame_is_writable(memory, lowest_address, initial_sp);
             emu.write_memory(lowest_address, zero_memory.data(), zero_memory.size());
 
             const emulator_object<CONTEXT64> context_record_obj{emu, new_sp};
@@ -231,8 +267,8 @@ namespace sogen
 
             std::array<char, 320> detail{};
             std::snprintf(detail.data(), detail.size(),
-                          "exception 0x%08X at ip 0x%llx (fault address 0x%llx, tid %u) could not be delivered: writing the "
-                          "exception dispatcher's frame below sp 0x%llx failed (%s)",
+                          "exception 0x%08X at ip 0x%llx (fault address 0x%llx, tid %u) could not be delivered: the exception "
+                          "dispatcher's frame below sp 0x%llx cannot be written (%s)",
                           static_cast<unsigned int>(record.ExceptionCode), static_cast<unsigned long long>(record.ExceptionAddress),
                           static_cast<unsigned long long>(has_address ? record.ExceptionInformation[1] : 0),
                           static_cast<unsigned int>(thread.id), static_cast<unsigned long long>(ctx.Rsp), reason);
@@ -447,16 +483,16 @@ namespace sogen
             }
         }
 
+        sync_wow64_cpu_reserved_context(win_emu, cpu, thread, ctx);
+
         try
         {
-            sync_wow64_cpu_reserved_context(win_emu, cpu, thread, ctx);
-
             EMU_EXCEPTION_POINTERS<EmulatorTraits<Emu64>> pointers{};
             pointers.ContextRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&ctx);
             pointers.ExceptionRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&record);
-            dispatch_exception_pointers(cpu, thread, win_emu.process.ki_user_exception_dispatcher, pointers);
+            dispatch_exception_pointers(cpu, win_emu.memory, thread, win_emu.process.ki_user_exception_dispatcher, pointers);
         }
-        catch (const std::exception& e)
+        catch (const undeliverable_exception& e)
         {
             end_process_on_undeliverable_exception(win_emu, thread, record, ctx, e.what());
         }
@@ -498,7 +534,14 @@ namespace sogen
         EMU_EXCEPTION_POINTERS<EmulatorTraits<Emu64>> pointers{};
         pointers.ContextRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&ctx);
         pointers.ExceptionRecord = reinterpret_cast<EmulatorTraits<Emu64>::PVOID>(&record);
-        dispatch_exception_pointers(cpu, vcpu.thread(), win_emu.process.ki_user_exception_dispatcher, pointers);
+        try
+        {
+            dispatch_exception_pointers(cpu, win_emu.memory, vcpu.thread(), win_emu.process.ki_user_exception_dispatcher, pointers);
+        }
+        catch (const undeliverable_exception& e)
+        {
+            end_process_on_undeliverable_exception(win_emu, vcpu.thread(), record, ctx, e.what());
+        }
     }
 
     void dispatch_exception_record(windows_emulator& win_emu, vcpu_context& vcpu, exception_record record, const arm64_context& ctx)
