@@ -1480,6 +1480,8 @@ namespace sogen::kvm
                 const bool written = entry != nullptr && (*entry & detail::page_table_entry_dirty) != 0;
                 this->set_page_no_execute(page_address, false);
                 it->second->execution_trap = false;
+                // The TLB may still hold the NX translation; flush it rather than take the fetch fault a second time.
+                this->guest_tlb_flush_pending_ = true;
 
                 if (this->execution_trap_callback_)
                 {
@@ -2426,7 +2428,9 @@ namespace sogen::kvm
                     return false;
                 }
 
-                const auto required = operation == memory_operation::write ? memory_permission::write : memory_permission::read;
+                const auto required = operation == memory_operation::write  ? memory_permission::write
+                                      : operation == memory_operation::exec ? memory_permission::exec
+                                                                            : memory_permission::read;
                 return (entry->second->permissions & required) == required;
             }
 
@@ -2512,14 +2516,19 @@ namespace sogen::kvm
 
                     // A fault on an access the page allows by now comes from a translation the TLB still holds (a PTE
                     // that got a right back needs no flush, but the CPU may fault on the old one once). Flush and run
-                    // the instruction again; a second fault at the same place is passed on.
+                    // the instruction again; a second fault at the same place with no other flush since is passed on.
+                    // The guard counts the retry's own flush in: any later flush (a right taken away, after which the
+                    // TLB can cache a restricted translation again) arms one more retry at the same place, so a
+                    // program that opens and closes the same page in a loop never sees a fault the page allows.
+                    // Instruction fetches are covered too (a page opened to execute, an execution trap just cleared).
                     const auto fault_ip = this->read_instruction_pointer();
-                    const bool is_fetch = operation == memory_operation::exec;
-                    if (!is_fetch && this->maps_page_for(fault_address, operation) &&
-                        (this->retried_fault_address_ != fault_address || this->retried_fault_ip_ != fault_ip))
+                    if (this->maps_page_for(fault_address, operation) &&
+                        (this->retried_fault_address_ != fault_address || this->retried_fault_ip_ != fault_ip ||
+                         this->retried_fault_flushes_ != this->guest_tlb_flushes_))
                     {
                         this->retried_fault_address_ = fault_address;
                         this->retried_fault_ip_ = fault_ip;
+                        this->retried_fault_flushes_ = this->guest_tlb_flushes_ + 1; // the count after the retry's flush
                         this->guest_tlb_flush_pending_ = true;
                         return true;
                     }
@@ -3261,6 +3270,7 @@ namespace sogen::kvm
             bool guest_tlb_flush_pending_ = false;
             uint64_t retried_fault_address_ = ~uint64_t{0};
             uint64_t retried_fault_ip_ = 0;
+            uint64_t retried_fault_flushes_ = 0;
             uint64_t guest_tlb_flushes_ = 0;
         };
 
