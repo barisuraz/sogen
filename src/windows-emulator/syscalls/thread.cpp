@@ -1561,10 +1561,10 @@ namespace sogen
                                          const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                          const handle process_handle, const uint64_t start_routine, const uint64_t argument,
                                          const ULONG create_flags, const EmulatorTraits<Emu64>::SIZE_T /*zero_bits*/,
-                                         const EmulatorTraits<Emu64>::SIZE_T stack_size,
-                                         const EmulatorTraits<Emu64>::SIZE_T maximum_stack_size,
+                                         EmulatorTraits<Emu64>::SIZE_T stack_size, EmulatorTraits<Emu64>::SIZE_T maximum_stack_size,
                                          const emulator_object<PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>> attribute_list)
         {
+
             constexpr ULONG valid_create_flags = 0x7F;
             if (create_flags & ~valid_create_flags)
             {
@@ -1651,6 +1651,27 @@ namespace sogen
                 }
 
                 return STATUS_SUCCESS;
+            }
+
+            // A thread of this WOW64 process also gets its 32-bit stack from these sizes. A size of 2 GB or more cannot be
+            // a stack in a 32-bit address space (combase's COM host thread passes 0xFFFFFFFF): use the image default, as
+            // for 0, instead of trying to allocate it.
+            if (c.proc.is_wow64_process)
+            {
+                constexpr uint64_t wow64_stack_size_limit = 0x80000000;
+                if (stack_size >= wow64_stack_size_limit || maximum_stack_size >= wow64_stack_size_limit)
+                {
+                    c.win_emu.log.warn("NtCreateThreadEx: WOW64 stack size 0x%llx / 0x%llx cannot fit a 32-bit space, using the default\n",
+                                       static_cast<unsigned long long>(stack_size), static_cast<unsigned long long>(maximum_stack_size));
+                }
+                if (stack_size >= wow64_stack_size_limit)
+                {
+                    stack_size = 0;
+                }
+                if (maximum_stack_size >= wow64_stack_size_limit)
+                {
+                    maximum_stack_size = 0;
+                }
             }
 
             uint64_t actual_stack_size = maximum_stack_size;
