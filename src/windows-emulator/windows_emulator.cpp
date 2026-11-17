@@ -1114,7 +1114,11 @@ namespace sogen
     bool windows_emulator::skip_idle_time()
     {
         using host_clock = std::chrono::steady_clock;
-        constexpr auto grace = std::chrono::milliseconds(25);
+        // A thread that only sleeps is skipped after a short grace. One that waits on an object, an I/O completion, a
+        // message or an alert may be woken by a host thread (a socket answer of the fake network, a file read), so the
+        // clock waits longer in real time before it moves past that thread's timeout.
+        constexpr auto sleep_grace = std::chrono::milliseconds(25);
+        constexpr auto wait_grace = std::chrono::milliseconds(100);
         constexpr auto max_skip = std::chrono::hours(1);
         constexpr uint64_t max_logged_skips = 64;
 
@@ -1148,51 +1152,43 @@ namespace sogen
             this->idle_host_since_ = host_now;
             return false;
         }
-        if (host_now - *this->idle_host_since_ < grace)
-        {
-            return false;
-        }
 
+        // Only deadlines still ahead count: one already due readies its thread on the next pass, and a timer that fired
+        // and keeps its old due time must not stop skipping for the rest of the run.
+        const auto guest_now = this->clock_->steady_now();
         constexpr auto never_min = host_clock::time_point::min();
         constexpr auto never_max = host_clock::time_point::max();
+        const auto ahead = [&](const host_clock::time_point due) { return due != never_min && due != never_max && due > guest_now; };
         std::optional<host_clock::time_point> earliest{};
         uint32_t earliest_thread{};
+        bool earliest_is_wait{};
         for (const auto& thread : this->process.threads | std::views::values)
         {
-            if (thread.is_terminated() || thread.suspended > 0 || !thread.await_time)
+            if (thread.is_terminated() || thread.suspended > 0 || !thread.await_time || !ahead(*thread.await_time))
             {
                 continue;
             }
-            const auto due = *thread.await_time;
-            if (due == never_min || due == never_max)
+            if (!earliest || *thread.await_time < *earliest)
             {
-                continue;
-            }
-            if (!earliest || due < *earliest)
-            {
-                earliest = due;
+                earliest = *thread.await_time;
                 earliest_thread = thread.id;
+                earliest_is_wait = !thread.await_objects.empty() || thread.await_msg_mask.has_value() ||
+                                   thread.await_file_io.has_value() || thread.waiting_for_alert;
             }
         }
         for (const auto& timer : this->process.timers | std::views::values)
         {
-            if (timer.due_time && *timer.due_time != never_min && *timer.due_time != never_max &&
-                (!earliest || *timer.due_time < *earliest))
+            if (timer.due_time && ahead(*timer.due_time) && (!earliest || *timer.due_time < *earliest))
             {
                 earliest = *timer.due_time;
                 earliest_thread = 0;
+                earliest_is_wait = false;
             }
         }
 
-        if (!earliest)
+        if (!earliest || host_now - *this->idle_host_since_ < (earliest_is_wait ? wait_grace : sleep_grace))
         {
             return false;
-        }
-
-        const auto guest_now = this->clock_->steady_now();
-        if (*earliest <= guest_now)
-        {
-            return false; // due already: the next pass readies it
         }
 
         auto skip = (*earliest - guest_now) + std::chrono::milliseconds(1);
