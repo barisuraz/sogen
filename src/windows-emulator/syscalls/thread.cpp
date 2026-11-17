@@ -1663,13 +1663,8 @@ namespace sogen
                 {
                     c.win_emu.log.warn("NtCreateThreadEx: WOW64 stack size 0x%llx / 0x%llx cannot fit a 32-bit space, using the default\n",
                                        static_cast<unsigned long long>(stack_size), static_cast<unsigned long long>(maximum_stack_size));
-                }
-                if (stack_size >= wow64_stack_size_limit)
-                {
+                    // Both sizes describe one stack: a committed size kept with a dropped reserve could exceed the default.
                     stack_size = 0;
-                }
-                if (maximum_stack_size >= wow64_stack_size_limit)
-                {
                     maximum_stack_size = 0;
                 }
             }
