@@ -1,4 +1,5 @@
-﻿#include "../std_include.hpp"
+﻿#include "../decoy_processes.hpp"
+#include "../std_include.hpp"
 #include "../emulator_utils.hpp"
 #include "../syscall_utils.hpp"
 
@@ -577,10 +578,32 @@ namespace sogen
                 c.vcpu.active_thread->teb64->access([&](const TEB64& teb) { process_id = teb.ClientId.UniqueProcess; });
             }
 
-            const auto image_name = u8_to_u16(c.win_emu.mod_manager.executable->name);
-            const auto image_name_length = image_name.size() * sizeof(char16_t);
-            const auto image_name_buffer_length = image_name_length + sizeof(char16_t);
-            const auto required = static_cast<uint32_t>(sizeof(proc_t) + image_name_buffer_length);
+            // The same processes as SystemProcessInformation (decoy_processes.hpp), then the guest.
+            struct entry
+            {
+                uint64_t pid;
+                uint64_t parent_pid;
+                std::u16string name;
+            };
+            std::vector<entry> entries;
+            entries.reserve(decoy_processes.size() + 1);
+            for (const auto& d : decoy_processes)
+            {
+                entries.push_back({.pid = d.pid, .parent_pid = d.parent_pid, .name = std::u16string{d.name}});
+            }
+            entries.push_back({.pid = process_id,
+                               .parent_pid = c.proc.parent_process_id,
+                               .name = u8_to_u16(c.win_emu.mod_manager.executable->name)});
+
+            const auto entry_size = [](const entry& e) {
+                return (sizeof(proc_t) + (e.name.size() + 1) * sizeof(char16_t) + 7) & ~static_cast<size_t>(7);
+            };
+            size_t required_size = 0;
+            for (const auto& e : entries)
+            {
+                required_size += entry_size(e);
+            }
+            const auto required = static_cast<uint32_t>(required_size);
 
             if (return_length)
             {
@@ -592,24 +615,30 @@ namespace sogen
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
 
-            proc_t proc{};
+            uint64_t offset = 0;
+            for (size_t i = 0; i < entries.size(); ++i)
+            {
+                const auto& e = entries[i];
+                const auto base = system_information + offset;
+                const auto size = entry_size(e);
+                const auto name_length = e.name.size() * sizeof(char16_t);
 
-            proc.NextEntryOffset = 0; // Single process; terminator
-            proc.UniqueProcessId = process_id;
-            proc.InheritedFromUniqueProcessId = c.proc.parent_process_id;
+                proc_t proc{};
+                proc.NextEntryOffset = i + 1 < entries.size() ? static_cast<ULONG>(size) : 0;
+                proc.UniqueProcessId = e.pid;
+                proc.InheritedFromUniqueProcessId = e.parent_pid;
+                // A per-process sequence number; the pid is unique enough here.
+                proc.SequenceNumber = e.pid;
 
-            // Ideally this should be a monotonically increasing value assigned when
-            // the emulated process is created. The process ID is a reasonable fallback
-            // when no separate sequence number is available.
-            proc.SequenceNumber = process_id;
+                const auto name_buffer = base + sizeof(proc);
+                proc.ImageName.Length = static_cast<USHORT>(name_length);
+                proc.ImageName.MaximumLength = e.name.empty() ? 0 : static_cast<USHORT>(name_length + sizeof(char16_t));
+                proc.ImageName.Buffer = e.name.empty() ? 0 : name_buffer;
 
-            const auto image_name_buffer = system_information + sizeof(proc);
-            proc.ImageName.Length = static_cast<USHORT>(image_name_length);
-            proc.ImageName.MaximumLength = static_cast<USHORT>(image_name_buffer_length);
-            proc.ImageName.Buffer = image_name_buffer;
-
-            c.emu.write_memory(system_information, &proc, sizeof(proc));
-            c.emu.write_memory(image_name_buffer, image_name.c_str(), image_name_buffer_length);
+                c.emu.write_memory(base, &proc, sizeof(proc));
+                c.emu.write_memory(name_buffer, e.name.c_str(), name_length + sizeof(char16_t));
+                offset += size;
+            }
 
             return STATUS_SUCCESS;
         }
@@ -648,11 +677,50 @@ namespace sogen
                 thread_ids.push_back(active_tid);
             }
 
-            const auto image_name = u8_to_u16(c.win_emu.mod_manager.executable->name);
-            const auto image_name_length = image_name.size() * sizeof(char16_t);
-            const auto image_name_buffer_length = image_name_length + sizeof(char16_t);
-            const auto thread_information_length = thread_ids.size() * sizeof(thread_t);
-            const auto required = static_cast<uint32_t>(sizeof(proc_t) + thread_information_length + image_name_buffer_length);
+            struct entry
+            {
+                uint64_t pid;
+                uint64_t parent_pid;
+                uint32_t session_id;
+                std::u16string name;
+                std::vector<uint64_t> threads;
+            };
+
+            // The other processes of the desktop session first (decoy_processes.hpp), then the guest.
+            const auto own_session = c.proc.peb64.read().SessionId;
+            std::vector<entry> entries;
+            entries.reserve(decoy_processes.size() + 1);
+            for (size_t i = 0; i < decoy_processes.size(); ++i)
+            {
+                const auto& d = decoy_processes[i];
+                entry e{.pid = d.pid,
+                        .parent_pid = d.parent_pid,
+                        .session_id = d.interactive_session ? own_session : 0,
+                        .name = std::u16string{d.name},
+                        .threads = {}};
+                for (uint32_t k = 0; k < d.thread_count; ++k)
+                {
+                    e.threads.push_back(decoy_thread_id(i, k));
+                }
+                entries.push_back(std::move(e));
+            }
+            entries.push_back({.pid = process_id,
+                               .parent_pid = c.proc.parent_process_id,
+                               .session_id = own_session,
+                               .name = u8_to_u16(c.win_emu.mod_manager.executable->name),
+                               .threads = std::move(thread_ids)});
+
+            const auto entry_size = [](const entry& e) {
+                const auto size = sizeof(proc_t) + e.threads.size() * sizeof(thread_t) + (e.name.size() + 1) * sizeof(char16_t);
+                return (size + 7) & ~static_cast<size_t>(7);
+            };
+
+            size_t required_size = 0;
+            for (const auto& e : entries)
+            {
+                required_size += entry_size(e);
+            }
+            const auto required = static_cast<uint32_t>(required_size);
 
             if (return_length)
             {
@@ -664,37 +732,47 @@ namespace sogen
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
 
-            proc_t proc{};
-            memset(&proc, 0, sizeof(proc));
-            proc.NextEntryOffset = 0; // single process; terminator
-            proc.NumberOfThreads = static_cast<ULONG>(thread_ids.size());
-            proc.BasePriority = 8;
-            proc.UniqueProcessId = process_id;
-            proc.InheritedFromUniqueProcessId = c.proc.parent_process_id;
-            proc.HandleCount = 0;
-            proc.SessionId = 0;
-
-            const auto image_name_buffer = system_information + sizeof(proc) + thread_information_length;
-            proc.ImageName.Length = static_cast<USHORT>(image_name_length);
-            proc.ImageName.MaximumLength = static_cast<USHORT>(image_name_buffer_length);
-            proc.ImageName.Buffer = image_name_buffer;
-
-            c.emu.write_memory(system_information, &proc, sizeof(proc));
-
-            for (size_t i = 0; i < thread_ids.size(); ++i)
+            uint64_t offset = 0;
+            for (size_t i = 0; i < entries.size(); ++i)
             {
-                thread_t info{};
-                memset(&info, 0, sizeof(info));
-                info.ClientId.UniqueProcess = process_id;
-                info.ClientId.UniqueThread = thread_ids[i];
-                info.Priority = 8;
-                info.BasePriority = 8;
-                info.ThreadState = 5; // Waiting
-                info.WaitReason = 6;  // WrQueue
-                c.emu.write_memory(system_information + sizeof(proc_t) + i * sizeof(thread_t), &info, sizeof(info));
-            }
+                const auto& e = entries[i];
+                const auto base = system_information + offset;
+                const auto size = entry_size(e);
+                const auto name_length = e.name.size() * sizeof(char16_t);
 
-            c.emu.write_memory(image_name_buffer, image_name.c_str(), image_name_buffer_length);
+                proc_t proc{};
+                memset(&proc, 0, sizeof(proc));
+                proc.NextEntryOffset = i + 1 < entries.size() ? static_cast<ULONG>(size) : 0;
+                proc.NumberOfThreads = static_cast<ULONG>(e.threads.size());
+                proc.BasePriority = 8;
+                proc.UniqueProcessId = e.pid;
+                proc.InheritedFromUniqueProcessId = e.parent_pid;
+                proc.HandleCount = 0;
+                proc.SessionId = e.session_id;
+
+                const auto name_buffer = base + sizeof(proc_t) + e.threads.size() * sizeof(thread_t);
+                proc.ImageName.Length = static_cast<USHORT>(name_length);
+                proc.ImageName.MaximumLength = e.name.empty() ? 0 : static_cast<USHORT>(name_length + sizeof(char16_t));
+                proc.ImageName.Buffer = e.name.empty() ? 0 : name_buffer;
+
+                c.emu.write_memory(base, &proc, sizeof(proc));
+
+                for (size_t k = 0; k < e.threads.size(); ++k)
+                {
+                    thread_t info{};
+                    memset(&info, 0, sizeof(info));
+                    info.ClientId.UniqueProcess = e.pid;
+                    info.ClientId.UniqueThread = e.threads[k];
+                    info.Priority = 8;
+                    info.BasePriority = 8;
+                    info.ThreadState = 5; // Waiting
+                    info.WaitReason = 6;  // WrQueue
+                    c.emu.write_memory(base + sizeof(proc_t) + k * sizeof(thread_t), &info, sizeof(info));
+                }
+
+                c.emu.write_memory(name_buffer, e.name.c_str(), name_length + sizeof(char16_t));
+                offset += size;
+            }
 
             return STATUS_SUCCESS;
         }

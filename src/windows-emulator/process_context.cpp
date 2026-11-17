@@ -1,3 +1,4 @@
+#include "decoy_processes.hpp"
 #include "std_include.hpp"
 #include "process_context.hpp"
 #include "code_page.hpp"
@@ -324,6 +325,9 @@ namespace sogen
     {
         this->process_id = app_settings.process_id;
         this->initial_thread_id = app_settings.thread_id;
+        // Started from the desktop, as on Windows: explorer is the parent (decoy_processes.hpp). A child process gets
+        // its creator's pid after this.
+        this->parent_process_id = decoy_explorer_pid;
         this->processes.get(GUEST_PROCESS_HANDLE)->id = this->process_id;
 
         const auto initial_mode = win_emu.max_display_mode().value_or(default_display_mode);
@@ -950,6 +954,8 @@ namespace sogen
         buffer.write(this->threads);
 
         buffer.write(this->threads.find_handle(active_thread).bits);
+        buffer.write(this->privileges_enabled);
+        buffer.write(this->privileges_disabled);
     }
 
     void process_context::deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread)
@@ -1098,6 +1104,8 @@ namespace sogen
         }
 
         active_thread = this->threads.get(buffer.read<uint64_t>());
+        buffer.read(this->privileges_enabled);
+        buffer.read(this->privileges_disabled);
         this->remote_section_mappings.clear();
     }
 

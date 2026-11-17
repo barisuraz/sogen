@@ -150,6 +150,71 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        // The privileges of the session's token, as Windows 11 gives them to an administrator account: the UAC-filtered
+        // token keeps five, the elevated one the usual set (SeDebugPrivilege disabled until enabled).
+        struct token_privilege
+        {
+            uint32_t luid;
+            bool enabled_by_default;
+        };
+
+        constexpr std::array<token_privilege, 5> filtered_token_privileges{{
+            {19, false}, // SeShutdownPrivilege
+            {23, true},  // SeChangeNotifyPrivilege
+            {25, false}, // SeUndockPrivilege
+            {33, false}, // SeIncreaseWorkingSetPrivilege
+            {34, false}, // SeTimeZonePrivilege
+        }};
+
+        constexpr std::array<token_privilege, 24> elevated_token_privileges{{
+            {5, false},  {8, false},  {9, false},  {10, false}, {11, false}, {12, false}, {13, false}, {14, false},
+            {15, false}, {17, false}, {18, false}, {19, false}, {20, false}, {22, false}, {23, true},  {24, false},
+            {25, false}, {28, false}, {29, true},  {30, true},  {33, false}, {34, false}, {35, false}, {36, false},
+        }};
+
+        constexpr uint32_t se_privilege_enabled_by_default = 0x1;
+        constexpr uint32_t se_privilege_enabled = 0x2;
+        constexpr NTSTATUS status_not_all_assigned = 0x00000106;
+
+        std::span<const token_privilege> session_token_privileges(const windows_emulator& win_emu)
+        {
+            if (win_emu.runs_elevated())
+            {
+                return elevated_token_privileges;
+            }
+            return filtered_token_privileges;
+        }
+
+        bool token_privilege_enabled(const process_context& proc, const token_privilege& privilege)
+        {
+            const auto bit = 1ULL << privilege.luid;
+            if (proc.privileges_disabled & bit)
+            {
+                return false;
+            }
+            return (proc.privileges_enabled & bit) != 0 || privilege.enabled_by_default;
+        }
+
+        uint32_t token_privilege_attributes(const process_context& proc, const token_privilege& privilege)
+        {
+            return (privilege.enabled_by_default ? se_privilege_enabled_by_default : 0) |
+                   (token_privilege_enabled(proc, privilege) ? se_privilege_enabled : 0);
+        }
+
+        // TOKEN_PRIVILEGES: ULONG PrivilegeCount, then LUID_AND_ATTRIBUTES { LUID (LowPart, HighPart), Attributes }.
+        std::vector<uint8_t> make_token_privileges(const std::vector<std::pair<uint32_t, uint32_t>>& entries)
+        {
+            std::vector<uint8_t> out(sizeof(ULONG) + entries.size() * 12, 0);
+            const auto count = static_cast<ULONG>(entries.size());
+            std::memcpy(out.data(), &count, sizeof(count));
+            for (size_t i = 0; i < entries.size(); ++i)
+            {
+                std::memcpy(out.data() + 4 + i * 12, &entries[i].first, sizeof(uint32_t));
+                std::memcpy(out.data() + 4 + i * 12 + 8, &entries[i].second, sizeof(uint32_t));
+            }
+            return out;
+        }
+
         NTSTATUS handle_NtQueryInformationToken(const syscall_context& c, const handle requested_token,
                                                 const TOKEN_INFORMATION_CLASS token_information_class, const uint64_t token_information,
                                                 const ULONG token_information_length, const emulator_object<ULONG> return_length)
@@ -190,13 +255,22 @@ namespace sogen
 
             if (token_information_class == TokenPrivileges)
             {
-                constexpr auto required_size = sizeof(ULONG);
+                std::vector<std::pair<uint32_t, uint32_t>> entries;
+                if (!anonymous)
+                {
+                    for (const auto& privilege : session_token_privileges(c.win_emu))
+                    {
+                        entries.emplace_back(privilege.luid, token_privilege_attributes(c.proc, privilege));
+                    }
+                }
+                const auto data = make_token_privileges(entries);
+                const auto required_size = static_cast<ULONG>(data.size());
                 return_length.write(required_size);
                 if (token_information_length < required_size)
                 {
                     return STATUS_BUFFER_TOO_SMALL;
                 }
-                emulator_object<ULONG>{c.emu, token_information}.write(0);
+                c.emu.write_memory(token_information, data.data(), data.size());
                 return STATUS_SUCCESS;
             }
 
@@ -786,9 +860,99 @@ namespace sogen
             return STATUS_NOT_SUPPORTED;
         }
 
-        NTSTATUS handle_NtAdjustPrivilegesToken()
+        // Enable or disable privileges the token has; a privilege it lacks is STATUS_NOT_ALL_ASSIGNED (a success code),
+        // as on Windows: a filtered token asked for SeDebugPrivilege answers that, the elevated one enables it.
+        NTSTATUS handle_NtAdjustPrivilegesToken(const syscall_context& c, const handle /*token_handle*/,
+                                                const BOOLEAN disable_all_privileges, const uint64_t new_state,
+                                                const ULONG buffer_length, const uint64_t previous_state,
+                                                const emulator_object<ULONG> return_length)
         {
-            return STATUS_NOT_SUPPORTED;
+            const auto privileges = session_token_privileges(c.win_emu);
+            std::vector<std::pair<const token_privilege*, bool>> changes;
+            bool not_all_assigned = false;
+
+            if (disable_all_privileges)
+            {
+                for (const auto& privilege : privileges)
+                {
+                    if (token_privilege_enabled(c.proc, privilege))
+                    {
+                        changes.emplace_back(&privilege, false);
+                    }
+                }
+            }
+            else
+            {
+                if (!new_state)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                ULONG count{};
+                if (!c.emu.try_read_memory(new_state, &count, sizeof(count)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                if (count > 64)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                for (ULONG i = 0; i < count; ++i)
+                {
+                    std::array<uint32_t, 3> entry{}; // LUID LowPart, HighPart, Attributes
+                    if (!c.emu.try_read_memory(new_state + 4 + static_cast<uint64_t>(i) * 12, entry.data(), sizeof(entry)))
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                    const auto found = std::ranges::find_if(
+                        privileges, [&](const token_privilege& privilege) { return entry[1] == 0 && privilege.luid == entry[0]; });
+                    if (found == privileges.end())
+                    {
+                        not_all_assigned = true;
+                        continue;
+                    }
+                    const bool enable = (entry[2] & se_privilege_enabled) != 0;
+                    if (token_privilege_enabled(c.proc, *found) != enable)
+                    {
+                        changes.emplace_back(&*found, enable);
+                    }
+                }
+            }
+
+            if (previous_state)
+            {
+                std::vector<std::pair<uint32_t, uint32_t>> previous;
+                for (const auto& [privilege, enable] : changes)
+                {
+                    previous.emplace_back(privilege->luid, token_privilege_attributes(c.proc, *privilege));
+                }
+                const auto data = make_token_privileges(previous);
+                return_length.write_if_valid(static_cast<ULONG>(data.size()));
+                if (buffer_length < data.size())
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                if (!c.emu.try_write_memory(previous_state, data.data(), data.size()))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+            }
+
+            for (const auto& [privilege, enable] : changes)
+            {
+                const auto bit = 1ULL << privilege->luid;
+                if (enable)
+                {
+                    c.proc.privileges_enabled |= bit;
+                    c.proc.privileges_disabled &= ~bit;
+                }
+                else
+                {
+                    c.proc.privileges_disabled |= bit;
+                    c.proc.privileges_enabled &= ~bit;
+                }
+            }
+
+            return not_all_assigned ? status_not_all_assigned : STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtQuerySecurityPolicy()

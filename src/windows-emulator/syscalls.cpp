@@ -536,7 +536,9 @@ namespace sogen
                                       emulator_object<ACCESS_MASK> granted_access, emulator_object<NTSTATUS> access_status);
         NTSTATUS handle_NtPrivilegeCheck(const syscall_context& c, handle client_token, emulator_pointer required_privileges,
                                          emulator_object<BOOLEAN> result);
-        NTSTATUS handle_NtAdjustPrivilegesToken();
+        NTSTATUS handle_NtAdjustPrivilegesToken(const syscall_context& c, handle token_handle, BOOLEAN disable_all_privileges,
+                                                uint64_t new_state, ULONG buffer_length, uint64_t previous_state,
+                                                emulator_object<ULONG> return_length);
         NTSTATUS handle_NtQuerySecurityPolicy();
         NTSTATUS handle_NtFlushInstructionCache(const syscall_context& c, handle process_handle, emulator_object<uint64_t> base_address,
                                                 uint64_t region_size);

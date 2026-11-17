@@ -1,3 +1,4 @@
+#include "../decoy_processes.hpp"
 #include "../std_include.hpp"
 #include "../emulator_utils.hpp"
 #include "../syscall_utils.hpp"
@@ -629,6 +630,81 @@ namespace sogen
                                                                                 });
                     default:
                         return STATUS_INFO_LENGTH_MISMATCH;
+                    }
+                }
+
+                // A process of the desktop session (decoy_processes.hpp): basic information, image name and session.
+                if (const auto decoy_index = decoy_process_from_handle(process_handle))
+                {
+                    const auto& d = decoy_processes[*decoy_index];
+                    const auto write_image_name = [&](const std::u16string& name) -> NTSTATUS {
+                        const auto string_length = name.size() * sizeof(char16_t);
+                        const auto required_length = sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + string_length + sizeof(char16_t);
+                        if (return_length)
+                        {
+                            return_length.write(static_cast<uint32_t>(required_length));
+                        }
+                        if (process_information_length < required_length)
+                        {
+                            return STATUS_INFO_LENGTH_MISMATCH;
+                        }
+                        const auto buffer = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
+                        const UNICODE_STRING<EmulatorTraits<Emu64>> str{
+                            .Length = static_cast<USHORT>(string_length),
+                            .MaximumLength = name.empty() ? USHORT{0} : static_cast<USHORT>(string_length + sizeof(char16_t)),
+                            .Buffer = name.empty() ? 0 : buffer,
+                        };
+                        if (!c.emu.try_write_memory(buffer, name.c_str(), string_length + sizeof(char16_t)) ||
+                            !c.emu.try_write_memory(process_information, &str, sizeof(str)))
+                        {
+                            return STATUS_ACCESS_VIOLATION;
+                        }
+                        return STATUS_SUCCESS;
+                    };
+
+                    switch (info_class)
+                    {
+                    case ProcessBasicInformation: {
+                        const auto init_decoy_info = [&](PROCESS_BASIC_INFORMATION64& basic_info) {
+                            basic_info = {};
+                            basic_info.ExitStatus = STATUS_PENDING; // STILL_ACTIVE
+                            basic_info.UniqueProcessId = d.pid;
+                            basic_info.InheritedFromUniqueProcessId = d.parent_pid;
+                        };
+                        switch (process_information_length)
+                        {
+                        case sizeof(PROCESS_BASIC_INFORMATION64):
+                            return handle_query<PROCESS_BASIC_INFORMATION64>(c.emu, process_information, process_information_length,
+                                                                             return_length, init_decoy_info);
+                        case sizeof(PROCESS_EXTENDED_BASIC_INFORMATION):
+                            return handle_query<PROCESS_EXTENDED_BASIC_INFORMATION>(c.emu, process_information,
+                                                                                    process_information_length, return_length,
+                                                                                    [&](PROCESS_EXTENDED_BASIC_INFORMATION& ext) {
+                                                                                        ext = {};
+                                                                                        ext.Size = sizeof(PROCESS_EXTENDED_BASIC_INFORMATION);
+                                                                                        init_decoy_info(ext.BasicInfo);
+                                                                                    });
+                        default:
+                            return STATUS_INFO_LENGTH_MISMATCH;
+                        }
+                    }
+                    case ProcessImageFileName: {
+                        std::u16string device_path{};
+                        if (d.path.size() > 2 && d.path[1] == u':')
+                        {
+                            device_path = u"\\Device\\HarddiskVolume3" + std::u16string{d.path.substr(2)};
+                        }
+                        return write_image_name(device_path);
+                    }
+                    case ProcessImageFileNameWin32:
+                        return write_image_name(std::u16string{d.path});
+                    case ProcessSessionInformation:
+                        return query_exact_size<ULONG>(c, process_information, process_information_length, return_length,
+                                                       [&](ULONG& session_id) {
+                                                           session_id = d.interactive_session ? c.proc.peb64.read().SessionId : 0;
+                                                       });
+                    default:
+                        return STATUS_ACCESS_DENIED;
                     }
                 }
 
@@ -1356,7 +1432,7 @@ namespace sogen
         }
 
         NTSTATUS handle_NtOpenProcess(const syscall_context& c, const emulator_object<handle> process_handle,
-                                      const ACCESS_MASK /*desired_access*/,
+                                      const ACCESS_MASK desired_access,
                                       const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> /*object_attributes*/,
                                       const emulator_object<CLIENT_ID64> client_id)
         {
@@ -1386,6 +1462,21 @@ namespace sogen
                     process_handle.write(handle);
                     return STATUS_SUCCESS;
                 }
+            }
+
+            // A process of the desktop session (decoy_processes.hpp, the root's parent among them): query rights only.
+            if (const auto decoy = find_decoy_process(id.UniqueProcess))
+            {
+                constexpr ACCESS_MASK query_rights = 0x00000400 /*PROCESS_QUERY_INFORMATION*/ |
+                                                     0x00001000 /*PROCESS_QUERY_LIMITED_INFORMATION*/ |
+                                                     0x00100000 /*SYNCHRONIZE*/ | 0x00020000 /*READ_CONTROL*/;
+                constexpr ACCESS_MASK maximum_allowed = 0x02000000;
+                if ((desired_access & ~(query_rights | maximum_allowed)) != 0)
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+                process_handle.write(make_decoy_process_handle(*decoy));
+                return STATUS_SUCCESS;
             }
 
             if (c.proc.parent_process_id != 0 && id.UniqueProcess == c.proc.parent_process_id)
