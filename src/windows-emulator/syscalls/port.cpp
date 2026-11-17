@@ -901,8 +901,12 @@ namespace sogen
 
             uint64_t completion_key{};
             handle completion_port{};
+            // The call reaches the emulator as the native syscall: for a WOW64 process wow64.dll has already turned the
+            // 32-bit structure into the 64-bit one (Length 16). Only an 8-byte structure is read in the 32-bit layout.
+            const auto use_32bit_layout =
+                c.proc.is_wow64_process && length < sizeof(ALPC_PORT_ASSOCIATE_COMPLETION_PORT<EmulatorTraits<Emu64>>);
             const auto status =
-                c.proc.is_wow64_process
+                use_32bit_layout
                     ? read_completion_association<EmulatorTraits<Emu32>>(c, port_information, length, completion_key, completion_port)
                     : read_completion_association<EmulatorTraits<Emu64>>(c, port_information, length, completion_key, completion_port);
             if (status != STATUS_SUCCESS)
