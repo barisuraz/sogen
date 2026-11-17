@@ -496,7 +496,7 @@ namespace sogen
 
             int button_score(const hwnd handle, const tracked_window& w) const
             {
-                if (!is_button_class(w.class_name) || w.width <= 0 || w.height <= 0 || !this->shown(handle))
+                if ((!is_button_class(w.class_name) && !is_choice(w)) || w.width <= 0 || w.height <= 0 || !this->shown(handle))
                 {
                     return 0;
                 }
@@ -511,8 +511,7 @@ namespace sogen
                     return 0;
                 }
                 const auto type = w.style & k_bs_typemask;
-                if (builtin && (type == k_bs_checkbox || type == k_bs_autocheckbox || type == k_bs_radiobutton ||
-                                type == k_bs_autoradiobutton))
+                if (is_choice(w))
                 {
                     // "I accept the agreement" style choices: picked before the button that goes on.
                     return (has_word(label, "accept") || has_word(label, "agree")) ? 5 : 0;
@@ -533,11 +532,23 @@ namespace sogen
                 return 0;
             }
 
+            // A checkbox or radio button: the builtin Button class and its superclasses (WinForms
+            // WindowsForms10.BUTTON.app.*, Delphi TButton...) by style, and classes named for it (Inno TNewCheckBox,
+            // TNewRadioButton) whatever their style. A style changed after creation (BM_SETSTYLE) is not seen.
             static bool is_choice(const tracked_window& w)
             {
+                std::string lower{};
+                for (const auto ch : w.class_name)
+                {
+                    lower.push_back(ch < 0x80 ? static_cast<char>(std::tolower(static_cast<unsigned char>(ch))) : '?');
+                }
+                if (lower.find("checkbox") != std::string::npos || lower.find("radio") != std::string::npos)
+                {
+                    return true;
+                }
                 const auto type = w.style & k_bs_typemask;
-                return w.class_name == u"Button" && (type == k_bs_checkbox || type == k_bs_autocheckbox ||
-                                                       type == k_bs_radiobutton || type == k_bs_autoradiobutton);
+                return is_button_class(w.class_name) && (type == k_bs_checkbox || type == k_bs_autocheckbox ||
+                                                         type == k_bs_radiobutton || type == k_bs_autoradiobutton);
             }
 
             // Enter presses the dialog's default button: not when that one cancels, closes or says no (a Yes/No box with
@@ -546,7 +557,8 @@ namespace sogen
             {
                 for (const auto& [handle, w] : this->windows_)
                 {
-                    if (w.class_name != u"Button" || (w.style & k_bs_typemask) != k_bs_defpushbutton || !this->is_descendant(handle, top))
+                    if (!is_button_class(w.class_name) || (w.style & k_bs_typemask) != k_bs_defpushbutton ||
+                        !this->is_descendant(handle, top))
                     {
                         continue;
                     }
