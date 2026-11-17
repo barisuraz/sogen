@@ -23,7 +23,9 @@ namespace sogen::sxs
         constexpr uint32_t roster_entry_root = 2;
         constexpr uint32_t assembly_information_root = 1;
         constexpr uint32_t assembly_information_private = 0x10;
+        constexpr uint32_t dll_redirection_path_includes_base_name = 1;
         constexpr uint32_t dll_redirection_path_omits_assembly_root = 2;
+        constexpr uint32_t dll_redirection_path_expand = 4;
         constexpr uint32_t activation_context_path_type_win32_file = 2;
         constexpr uint32_t rt_manifest = 24;
 
@@ -172,7 +174,14 @@ namespace sogen::sxs
         static_assert(sizeof(string_section_entry) == 24);
         static_assert(sizeof(assembly_global_information) == 56);
         static_assert(sizeof(assembly_information) == 108);
+        struct dll_redirection_path_segment
+        {
+            uint32_t length;
+            uint32_t offset;
+        };
+
         static_assert(sizeof(dll_redirection) == 20);
+        static_assert(sizeof(dll_redirection_path_segment) == 8);
 
         struct version
         {
@@ -226,6 +235,7 @@ namespace sogen::sxs
             std::optional<assembly_identity> identity{};
             std::vector<assembly_dependency> dependencies{};
             std::vector<std::u16string> files{};
+            std::vector<std::u16string> file_load_from{};
         };
 
         struct xml_element
@@ -254,6 +264,7 @@ namespace sogen::sxs
             std::u16string policy_path{};
             std::u16string directory_name{};
             std::vector<std::u16string> files{};
+            std::vector<std::u16string> file_load_from{};
             std::vector<assembly_dependency> dependencies{};
             uint32_t flags{};
             uint32_t pseudokey{};
@@ -739,6 +750,9 @@ namespace sogen::sxs
                 if (const auto name = file->attributes.find("name"); name != file->attributes.end())
                 {
                     manifest.files.push_back(u8_to_u16(name->second));
+                    const auto load_from = file->attributes.find("loadfrom");
+                    manifest.file_load_from.push_back(load_from != file->attributes.end() ? u8_to_u16(load_from->second)
+                                                                                         : std::u16string{});
                 }
             }
             return manifest;
@@ -1174,6 +1188,7 @@ namespace sogen::sxs
                 result.manifest_path = (application_directory / entry.relative_path).u16string();
                 result.directory_name = entry.directory_name;
                 result.files = std::move(manifest.files);
+                result.file_load_from = std::move(manifest.file_load_from);
                 result.dependencies = std::move(manifest.dependencies);
                 result.flags = assembly_information_private;
                 return result;
@@ -1250,6 +1265,7 @@ namespace sogen::sxs
                 result.manifest_path = (manifests_path / windows_path(entry.name)).u16string();
                 result.directory_name = stem;
                 result.files = std::move(manifest.files);
+                result.file_load_from = std::move(manifest.file_load_from);
                 result.dependencies = std::move(manifest.dependencies);
                 if (identity_matches(result.identity, identity, true))
                 {
@@ -1465,6 +1481,7 @@ namespace sogen::sxs
         struct dll_entry
         {
             std::u16string name{};
+            std::u16string load_from{};
             uint32_t roster_index{};
             uint32_t hash{};
             uint32_t entry_offset{};
@@ -1475,10 +1492,16 @@ namespace sogen::sxs
             std::vector<dll_entry> dlls{};
             for (size_t index = 0; index < assemblies.size(); ++index)
             {
-                for (const auto& file : assemblies[index].files)
+                const auto& assembly = assemblies[index];
+                for (size_t file_index = 0; file_index < assembly.files.size(); ++file_index)
                 {
+                    const auto& file = assembly.files[file_index];
                     dll_entry dll{};
                     dll.name = file;
+                    if (file_index < assembly.file_load_from.size())
+                    {
+                        dll.load_from = assembly.file_load_from[file_index];
+                    }
                     dll.roster_index = checked_u32(index + 1);
                     dll.hash = hash_string(file);
                     dlls.push_back(std::move(dll));
@@ -1506,6 +1529,26 @@ namespace sogen::sxs
                 redirection.flags = dll_redirection_path_omits_assembly_root;
                 entry.offset = checked_u32(section.append(redirection));
                 entry.length = sizeof(dll_redirection);
+                if (!dll.load_from.empty())
+                {
+                    // <file name="x.dll" loadFrom="%SystemRoot%\system32\"/>: one path segment, environment variables
+                    // expanded by the loader; a loadFrom that does not end in a backslash names the file itself.
+                    // Without it the entry meant "assembly root + name", i.e. the application directory.
+                    const auto segment_offset = section.append(dll_redirection_path_segment{});
+                    const auto path_offset = section.append_string(dll.load_from);
+                    section.align(4);
+                    redirection.flags = dll_redirection_path_expand;
+                    if (dll.load_from.back() != u'\\' && dll.load_from.back() != u'/')
+                    {
+                        redirection.flags |= dll_redirection_path_includes_base_name;
+                    }
+                    redirection.total_path_length = byte_length(dll.load_from);
+                    redirection.path_segment_count = 1;
+                    redirection.path_segment_offset = checked_u32(segment_offset);
+                    section.write(entry.offset, redirection);
+                    section.write(segment_offset, dll_redirection_path_segment{.length = byte_length(dll.load_from),
+                                                                               .offset = checked_u32(path_offset)});
+                }
                 dll.entry_offset = checked_u32(entries_offset + index * sizeof(entry));
                 section.write(dll.entry_offset, entry);
             }
@@ -1638,6 +1681,7 @@ namespace sogen::sxs
                 root.policy_path = config->path;
             }
             root.files = std::move(manifest.files);
+            root.file_load_from = std::move(manifest.file_load_from);
             root.flags = assembly_information_root | assembly_information_private;
 
             std::vector<resolved_assembly> assemblies{};
