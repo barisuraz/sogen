@@ -20,6 +20,17 @@ namespace sogen
     {
         namespace
         {
+            // A volume's serial number: format.exe gives each volume a random one, and it is never 0 on a real disk (a
+            // check sandboxes fail). One fixed value per drive letter, the same in FileFsVolumeInformation and
+            // FileIdInformation.
+            uint32_t volume_serial_number(const uint8_t drive_number)
+            {
+                return 0x5A3C91E2u ^ (static_cast<uint32_t>(drive_number) * 0x01010101u);
+            }
+
+            // When the volume was formatted: a fixed date a few years back, like a used machine.
+            constexpr int64_t volume_creation_unix_time = 1655301612; // 2022-06-15
+
             struct file_completion_information
             {
                 handle completion_port;
@@ -543,8 +554,13 @@ namespace sogen
                                                                    });
 
             case FileFsVolumeInformation:
-                return handle_query<FILE_FS_VOLUME_INFORMATION>(c.emu, fs_information, length, io_status_block,
-                                                                [&](FILE_FS_VOLUME_INFORMATION&) {});
+                return handle_query<FILE_FS_VOLUME_INFORMATION>(
+                    c.emu, fs_information, length, io_status_block, [&](FILE_FS_VOLUME_INFORMATION& info) {
+                        const auto* f = c.proc.files.get(file_handle);
+                        info.VolumeSerialNumber = volume_serial_number(f ? f->drive_number : static_cast<uint8_t>('c' - 'a' + 1));
+                        info.VolumeCreationTime = utils::convert_unix_to_windows_time(volume_creation_unix_time);
+                        info.SupportsObjects = TRUE;
+                    });
 
             case FileFsAttributeInformation:
                 return handle_query<_FILE_FS_ATTRIBUTE_INFORMATION>(
@@ -969,7 +985,7 @@ namespace sogen
                 const emulator_object<FILE_ID_INFORMATION> info{c.emu, file_information};
                 FILE_ID_INFORMATION i{};
 
-                i.VolumeSerialNumber = f->drive_number;
+                i.VolumeSerialNumber = volume_serial_number(f->drive_number);
                 memset(&i.FileId, 0, sizeof(i.FileId));
                 memcpy(&i.FileId.Identifier[0], &file_stat.st_ino, sizeof(file_stat.st_ino));
 

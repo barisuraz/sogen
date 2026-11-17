@@ -90,9 +90,12 @@ namespace sogen
                 .luid = 0x0006000001000000, // IF_TYPE_ETHERNET_CSMACD, NetLuidIndex 1
                 .type = 6,
                 .alias = u"Ethernet",
-                .description = u"Sogen Ethernet Adapter",
+                // What a desktop reports: the onboard Intel NIC of a Dell business PC, with a MAC in Dell Inc.s
+                // universally administered range (D8:9E:F3). A locally administered address (02:...) and an adapter
+                // named after the emulator are what sandbox checks look for.
+                .description = u"Intel(R) Ethernet Connection (7) I219-LM",
                 .physical_address_length = 6,
-                .physical_address = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07},
+                .physical_address = {0xD8, 0x9E, 0xF3, 0x1A, 0x6C, 0x47},
                 .mtu = 1500,
                 .link_speed = 1000000000,
                 .access_type = 2,      // NET_IF_ACCESS_BROADCAST
