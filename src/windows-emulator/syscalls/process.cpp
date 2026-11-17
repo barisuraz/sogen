@@ -906,6 +906,10 @@ namespace sogen
 
             case ProcessBasicInformation: {
                 const auto init_basic_info = [&](PROCESS_BASIC_INFORMATION64& basic_info) {
+                    // The process asking about itself is running: STILL_ACTIVE, as Windows answers. Left at 0,
+                    // GetExitCodeProcess reported exit code 0 and .NET Process.Handle / HasExited took the
+                    // process for exited.
+                    basic_info.ExitStatus = STATUS_PENDING;
                     basic_info.PebBaseAddress = c.proc.peb64.value();
                     const auto processor_count =
                         c.proc.kusd.access([](const KUSER_SHARED_DATA64& kusd) { return kusd.ActiveProcessorCount; });
