@@ -265,12 +265,18 @@ namespace sogen
                 }
                 const auto data = make_token_privileges(entries);
                 const auto required_size = static_cast<ULONG>(data.size());
-                return_length.write(required_size);
+                if (return_length && !return_length.try_write(required_size))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
                 if (token_information_length < required_size)
                 {
                     return STATUS_BUFFER_TOO_SMALL;
                 }
-                c.emu.write_memory(token_information, data.data(), data.size());
+                if (!c.emu.try_write_memory(token_information, data.data(), data.size()))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
                 return STATUS_SUCCESS;
             }
 
@@ -567,7 +573,10 @@ namespace sogen
             if (token_information_class == TokenStatistics)
             {
                 constexpr auto required_size = sizeof(TOKEN_STATISTICS);
-                return_length.write(required_size);
+                if (return_length && !return_length.try_write(required_size))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
                 if (required_size > token_information_length)
                 {
@@ -582,10 +591,13 @@ namespace sogen
                 stats.TokenType = get_token_type(token_handle);
                 stats.ImpersonationLevel = !anonymous && stats.TokenType == TokenImpersonation ? SecurityImpersonation : SecurityAnonymous;
                 stats.GroupCount = anonymous ? 0 : static_cast<ULONG>(get_token_groups(c, sid).size());
-                stats.PrivilegeCount = 0;
+                stats.PrivilegeCount = anonymous ? 0 : static_cast<ULONG>(session_token_privileges(c.win_emu).size());
                 stats.ModifiedId.LowPart = token_modified_id;
 
-                c.emu.write_memory(token_information, stats);
+                if (!c.emu.try_write_memory(token_information, &stats, sizeof(stats)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
                 return STATUS_SUCCESS;
             }
@@ -862,23 +874,67 @@ namespace sogen
 
         // Enable or disable privileges the token has; a privilege it lacks is STATUS_NOT_ALL_ASSIGNED (a success code),
         // as on Windows: a filtered token asked for SeDebugPrivilege answers that, the elevated one enables it.
-        NTSTATUS handle_NtAdjustPrivilegesToken(const syscall_context& c, const handle /*token_handle*/,
+        NTSTATUS handle_NtAdjustPrivilegesToken(const syscall_context& c, const handle requested_token,
                                                 const BOOLEAN disable_all_privileges, const uint64_t new_state,
                                                 const ULONG buffer_length, const uint64_t previous_state,
                                                 const emulator_object<ULONG> return_length)
         {
-            const auto privileges = session_token_privileges(c.win_emu);
-            std::vector<std::pair<const token_privilege*, bool>> changes;
+            const auto token_handle = resolve_token(c, requested_token);
+            if (token_handle == 0 && requested_token == CURRENT_THREAD_TOKEN)
+            {
+                return STATUS_NO_TOKEN;
+            }
+            if (token_handle != CURRENT_PROCESS_TOKEN && token_handle != CURRENT_THREAD_TOKEN &&
+                token_handle != CURRENT_THREAD_EFFECTIVE_TOKEN && token_handle != DUMMY_IMPERSONATION_TOKEN &&
+                token_handle != ANONYMOUS_IMPERSONATION_TOKEN)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            // The anonymous token has no privileges.
+            const auto privileges = token_handle == ANONYMOUS_IMPERSONATION_TOKEN ? std::span<const token_privilege>{}
+                                                                                   : session_token_privileges(c.win_emu);
+
+            // Apply the entries in order on a copy, so that a privilege named twice ends as the last entry says.
+            auto enabled = c.proc.privileges_enabled;
+            auto disabled = c.proc.privileges_disabled;
+            const auto is_enabled = [&](const token_privilege& privilege) {
+                const auto bit = 1ULL << privilege.luid;
+                if (disabled & bit)
+                {
+                    return false;
+                }
+                return (enabled & bit) != 0 || privilege.enabled_by_default;
+            };
+            std::vector<const token_privilege*> changed; // in first-change order, for PreviousState
+            const auto set = [&](const token_privilege& privilege, const bool enable) {
+                if (is_enabled(privilege) == enable)
+                {
+                    return;
+                }
+                if (std::ranges::find(changed, &privilege) == changed.end())
+                {
+                    changed.push_back(&privilege);
+                }
+                const auto bit = 1ULL << privilege.luid;
+                if (enable)
+                {
+                    enabled |= bit;
+                    disabled &= ~bit;
+                }
+                else
+                {
+                    disabled |= bit;
+                    enabled &= ~bit;
+                }
+            };
             bool not_all_assigned = false;
 
             if (disable_all_privileges)
             {
                 for (const auto& privilege : privileges)
                 {
-                    if (token_privilege_enabled(c.proc, privilege))
-                    {
-                        changes.emplace_back(&privilege, false);
-                    }
+                    set(privilege, false);
                 }
             }
             else
@@ -910,23 +966,22 @@ namespace sogen
                         not_all_assigned = true;
                         continue;
                     }
-                    const bool enable = (entry[2] & se_privilege_enabled) != 0;
-                    if (token_privilege_enabled(c.proc, *found) != enable)
-                    {
-                        changes.emplace_back(&*found, enable);
-                    }
+                    set(*found, (entry[2] & se_privilege_enabled) != 0);
                 }
             }
 
             if (previous_state)
             {
                 std::vector<std::pair<uint32_t, uint32_t>> previous;
-                for (const auto& [privilege, enable] : changes)
+                for (const auto* privilege : changed)
                 {
                     previous.emplace_back(privilege->luid, token_privilege_attributes(c.proc, *privilege));
                 }
                 const auto data = make_token_privileges(previous);
-                return_length.write_if_valid(static_cast<ULONG>(data.size()));
+                if (!return_length || !return_length.try_write(static_cast<ULONG>(data.size())))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
                 if (buffer_length < data.size())
                 {
                     return STATUS_BUFFER_TOO_SMALL;
@@ -937,21 +992,8 @@ namespace sogen
                 }
             }
 
-            for (const auto& [privilege, enable] : changes)
-            {
-                const auto bit = 1ULL << privilege->luid;
-                if (enable)
-                {
-                    c.proc.privileges_enabled |= bit;
-                    c.proc.privileges_disabled &= ~bit;
-                }
-                else
-                {
-                    c.proc.privileges_disabled |= bit;
-                    c.proc.privileges_enabled &= ~bit;
-                }
-            }
-
+            c.proc.privileges_enabled = enabled;
+            c.proc.privileges_disabled = disabled;
             return not_all_assigned ? status_not_all_assigned : STATUS_SUCCESS;
         }
 

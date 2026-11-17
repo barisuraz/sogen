@@ -956,6 +956,7 @@ namespace sogen
         buffer.write(this->threads.find_handle(active_thread).bits);
         buffer.write(this->privileges_enabled);
         buffer.write(this->privileges_disabled);
+        buffer.write(this->decoy_boot_time);
     }
 
     void process_context::deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread)
@@ -1106,6 +1107,7 @@ namespace sogen
         active_thread = this->threads.get(buffer.read<uint64_t>());
         buffer.read(this->privileges_enabled);
         buffer.read(this->privileges_disabled);
+        buffer.read(this->decoy_boot_time);
         this->remote_section_mappings.clear();
     }
 
@@ -1499,7 +1501,14 @@ namespace sogen
                                           const uint64_t stack_size, const uint32_t create_flags, const bool initial_thread,
                                           const uint64_t stack_commit_size)
     {
-        const uint32_t thread_id = this->initial_thread_id + this->spawned_thread_count++ * 4;
+        // Process and thread ids share one space: skip the pids of the desktop session's processes, the Steam stand-in,
+        // the guest's parent and the guest's own.
+        uint32_t thread_id = this->initial_thread_id + this->spawned_thread_count++ * 4;
+        while (find_decoy_process(thread_id) || thread_id == this->process_id || thread_id == STEAM_FAKE_PROCESS_ID ||
+               thread_id == this->parent_process_id)
+        {
+            thread_id = this->initial_thread_id + this->spawned_thread_count++ * 4;
+        }
         emulator_thread t{memory, *this, start_address, argument, stack_size, create_flags, thread_id, initial_thread, stack_commit_size};
         auto [h, thr] = this->threads.store_and_get(std::move(t));
         this->thread_handles_by_id[thr->id] = h;

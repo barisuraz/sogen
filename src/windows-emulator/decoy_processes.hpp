@@ -2,7 +2,10 @@
 
 #include "handles.hpp"
 
+#include <utils/time.hpp>
+
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -57,6 +60,29 @@ namespace sogen
     constexpr uint64_t decoy_thread_id(const size_t process_index, const uint32_t thread_index)
     {
         return 0x40000 + process_index * 0x400 + static_cast<uint64_t>(thread_index) * 4;
+    }
+
+    // A listed process's creation and CPU times, as FILETIME values. The processes started with the system, one
+    // millisecond apart in pid order, from the boot time the guest sees (system now minus its uptime), taken once per
+    // process (`boot_time`, 0 until first used) so that every query of one process gives the same start.
+    struct decoy_times
+    {
+        int64_t create;
+        int64_t user;
+        int64_t kernel;
+    };
+
+    inline decoy_times times_of_decoy(utils::clock& clock, int64_t& boot_time, const decoy_process& d)
+    {
+        if (boot_time == 0)
+        {
+            const auto boot = clock.system_now() - clock.steady_now().time_since_epoch();
+            boot_time = std::chrono::duration_cast<std::chrono::nanoseconds>(boot.time_since_epoch()).count() / 100 +
+                        WINDOWS_EPOCH_DIFFERENCE;
+        }
+        return {.create = boot_time + static_cast<int64_t>(d.pid) * 10'000,
+                .user = static_cast<int64_t>(d.thread_count) * 1'560'000,
+                .kernel = static_cast<int64_t>(d.thread_count) * 2'340'000};
     }
 
     constexpr uint32_t decoy_handle_base = 0x100;

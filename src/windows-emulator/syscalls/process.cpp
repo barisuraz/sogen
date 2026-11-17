@@ -642,7 +642,7 @@ namespace sogen
                         const auto required_length = sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + string_length + sizeof(char16_t);
                         if (return_length)
                         {
-                            return_length.write(static_cast<uint32_t>(required_length));
+                            return_length.try_write(static_cast<uint32_t>(required_length));
                         }
                         if (process_information_length < required_length)
                         {
@@ -662,8 +662,28 @@ namespace sogen
                         return STATUS_SUCCESS;
                     };
 
+                    // The answer goes to the caller's buffer: an unwritable one is STATUS_ACCESS_VIOLATION, as on Windows.
+                    if (const auto status = probe_output_buffer(c, process_information, process_information_length);
+                        status != STATUS_SUCCESS)
+                    {
+                        return status;
+                    }
+
                     switch (info_class)
                     {
+                    case ProcessWow64Information: // a native 64-bit process: no 32-bit PEB
+                        return query_exact_size<EmulatorTraits<Emu64>::ULONG_PTR>(
+                            c, process_information, process_information_length, return_length,
+                            [](EmulatorTraits<Emu64>::ULONG_PTR& peb32) { peb32 = 0; });
+                    case ProcessTimes:
+                        return query_exact_size<KERNEL_USER_TIMES>(c, process_information, process_information_length, return_length,
+                                                                   [&](KERNEL_USER_TIMES& times) {
+                                                                   const auto values = times_of_decoy(c.win_emu.clock(), c.proc.decoy_boot_time, d);
+                                                                   times = {};
+                                                                   times.CreateTime.QuadPart = values.create;
+                                                                   times.UserTime.QuadPart = values.user;
+                                                                   times.KernelTime.QuadPart = values.kernel;
+                                                               });
                     case ProcessBasicInformation: {
                         const auto init_decoy_info = [&](PROCESS_BASIC_INFORMATION64& basic_info) {
                             basic_info = {};
@@ -701,7 +721,8 @@ namespace sogen
                     case ProcessSessionInformation:
                         return query_exact_size<ULONG>(c, process_information, process_information_length, return_length,
                                                        [&](ULONG& session_id) {
-                                                           session_id = d.interactive_session ? c.proc.peb64.read().SessionId : 0;
+                                                           const auto peb = c.proc.peb64.try_read();
+                                                           session_id = d.interactive_session && peb ? peb->SessionId : 0;
                                                        });
                     default:
                         return STATUS_ACCESS_DENIED;

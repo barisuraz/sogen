@@ -318,7 +318,7 @@ namespace sogen
 
             if (return_length)
             {
-                return_length.write(required);
+                return_length.try_write(required);
             }
 
             if (system_information_length < required)
@@ -349,7 +349,7 @@ namespace sogen
 
             if (return_length)
             {
-                return_length.write(required);
+                return_length.try_write(required);
             }
 
             if (system_information_length < required)
@@ -564,6 +564,12 @@ namespace sogen
             return required_size > system_information_length ? STATUS_INFO_LENGTH_MISMATCH : STATUS_SUCCESS;
         }
 
+        uint32_t own_session_id(const syscall_context& c)
+        {
+            const auto peb = c.proc.peb64.try_read();
+            return peb ? peb->SessionId : 0;
+        }
+
         NTSTATUS handle_system_basicprocess_information(const syscall_context& c, const uint64_t system_information,
                                                         const uint32_t system_information_length,
                                                         const emulator_object<uint32_t> return_length)
@@ -607,7 +613,7 @@ namespace sogen
 
             if (return_length)
             {
-                return_length.write(required);
+                return_length.try_write(required);
             }
 
             if (system_information_length < required)
@@ -615,11 +621,11 @@ namespace sogen
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
 
+            std::vector<uint8_t> out(required_size, 0);
             uint64_t offset = 0;
             for (size_t i = 0; i < entries.size(); ++i)
             {
                 const auto& e = entries[i];
-                const auto base = system_information + offset;
                 const auto size = entry_size(e);
                 const auto name_length = e.name.size() * sizeof(char16_t);
 
@@ -630,14 +636,19 @@ namespace sogen
                 // A per-process sequence number; the pid is unique enough here.
                 proc.SequenceNumber = e.pid;
 
-                const auto name_buffer = base + sizeof(proc);
+                const auto name_offset = offset + sizeof(proc);
                 proc.ImageName.Length = static_cast<USHORT>(name_length);
                 proc.ImageName.MaximumLength = e.name.empty() ? 0 : static_cast<USHORT>(name_length + sizeof(char16_t));
-                proc.ImageName.Buffer = e.name.empty() ? 0 : name_buffer;
+                proc.ImageName.Buffer = e.name.empty() ? 0 : system_information + name_offset;
 
-                c.emu.write_memory(base, &proc, sizeof(proc));
-                c.emu.write_memory(name_buffer, e.name.c_str(), name_length + sizeof(char16_t));
+                std::memcpy(out.data() + offset, &proc, sizeof(proc));
+                std::memcpy(out.data() + name_offset, e.name.c_str(), name_length);
                 offset += size;
+            }
+
+            if (!c.emu.try_write_memory(system_information, out.data(), out.size()))
+            {
+                return STATUS_ACCESS_VIOLATION;
             }
 
             return STATUS_SUCCESS;
@@ -684,10 +695,11 @@ namespace sogen
                 uint32_t session_id;
                 std::u16string name;
                 std::vector<uint64_t> threads;
+                const decoy_process* decoy;
             };
 
             // The other processes of the desktop session first (decoy_processes.hpp), then the guest.
-            const auto own_session = c.proc.peb64.read().SessionId;
+            const auto own_session = own_session_id(c);
             std::vector<entry> entries;
             entries.reserve(decoy_processes.size() + 1);
             for (size_t i = 0; i < decoy_processes.size(); ++i)
@@ -697,7 +709,8 @@ namespace sogen
                         .parent_pid = d.parent_pid,
                         .session_id = d.interactive_session ? own_session : 0,
                         .name = std::u16string{d.name},
-                        .threads = {}};
+                        .threads = {},
+                        .decoy = &d};
                 for (uint32_t k = 0; k < d.thread_count; ++k)
                 {
                     e.threads.push_back(decoy_thread_id(i, k));
@@ -708,7 +721,8 @@ namespace sogen
                                .parent_pid = c.proc.parent_process_id,
                                .session_id = own_session,
                                .name = u8_to_u16(c.win_emu.mod_manager.executable->name),
-                               .threads = std::move(thread_ids)});
+                               .threads = std::move(thread_ids),
+                               .decoy = nullptr});
 
             const auto entry_size = [](const entry& e) {
                 const auto size = sizeof(proc_t) + e.threads.size() * sizeof(thread_t) + (e.name.size() + 1) * sizeof(char16_t);
@@ -724,7 +738,7 @@ namespace sogen
 
             if (return_length)
             {
-                return_length.write(required);
+                return_length.try_write(required);
             }
 
             if (system_information_length < required)
@@ -732,11 +746,11 @@ namespace sogen
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
 
+            std::vector<uint8_t> out(required_size, 0);
             uint64_t offset = 0;
             for (size_t i = 0; i < entries.size(); ++i)
             {
                 const auto& e = entries[i];
-                const auto base = system_information + offset;
                 const auto size = entry_size(e);
                 const auto name_length = e.name.size() * sizeof(char16_t);
 
@@ -747,15 +761,31 @@ namespace sogen
                 proc.BasePriority = 8;
                 proc.UniqueProcessId = e.pid;
                 proc.InheritedFromUniqueProcessId = e.parent_pid;
-                proc.HandleCount = 0;
                 proc.SessionId = e.session_id;
+                if (e.decoy)
+                {
+                    // Plausible counters for the processes of the desktop session (decoy_processes.hpp).
+                    const auto& d = *e.decoy;
+                    const auto times = times_of_decoy(c.win_emu.clock(), c.proc.decoy_boot_time, d);
+                    proc.CreateTime.QuadPart = times.create;
+                    proc.UserTime.QuadPart = times.user;
+                    proc.KernelTime.QuadPart = times.kernel;
+                    proc.HandleCount = 120 + d.thread_count * 23;
+                    proc.WorkingSetSize = (4 + static_cast<uint64_t>(d.thread_count) * 3) * 0x100000;
+                    proc.PeakWorkingSetSize = proc.WorkingSetSize + 0x200000;
+                    proc.VirtualSize = 0x2000000000ULL + static_cast<uint64_t>(d.thread_count) * 0x4000000;
+                    proc.PeakVirtualSize = proc.VirtualSize + 0x1000000;
+                    proc.PagefileUsage = proc.WorkingSetSize / 2;
+                    proc.PeakPagefileUsage = proc.PagefileUsage + 0x100000;
+                    proc.PrivatePageCount = proc.PagefileUsage;
+                }
 
-                const auto name_buffer = base + sizeof(proc_t) + e.threads.size() * sizeof(thread_t);
+                const auto name_offset = offset + sizeof(proc_t) + e.threads.size() * sizeof(thread_t);
                 proc.ImageName.Length = static_cast<USHORT>(name_length);
                 proc.ImageName.MaximumLength = e.name.empty() ? 0 : static_cast<USHORT>(name_length + sizeof(char16_t));
-                proc.ImageName.Buffer = e.name.empty() ? 0 : name_buffer;
+                proc.ImageName.Buffer = e.name.empty() ? 0 : system_information + name_offset;
 
-                c.emu.write_memory(base, &proc, sizeof(proc));
+                std::memcpy(out.data() + offset, &proc, sizeof(proc));
 
                 for (size_t k = 0; k < e.threads.size(); ++k)
                 {
@@ -767,11 +797,16 @@ namespace sogen
                     info.BasePriority = 8;
                     info.ThreadState = 5; // Waiting
                     info.WaitReason = 6;  // WrQueue
-                    c.emu.write_memory(base + sizeof(proc_t) + k * sizeof(thread_t), &info, sizeof(info));
+                    std::memcpy(out.data() + offset + sizeof(proc_t) + k * sizeof(thread_t), &info, sizeof(info));
                 }
 
-                c.emu.write_memory(name_buffer, e.name.c_str(), name_length + sizeof(char16_t));
+                std::memcpy(out.data() + name_offset, e.name.c_str(), name_length);
                 offset += size;
+            }
+
+            if (!c.emu.try_write_memory(system_information, out.data(), out.size()))
+            {
+                return STATUS_ACCESS_VIOLATION;
             }
 
             return STATUS_SUCCESS;
@@ -1228,9 +1263,11 @@ namespace sogen
                 const auto is_current_process = process.bits != 0 && c.proc.is_current_process_handle(process);
                 const auto* other_process =
                     !is_current_process && process.value.type == handle_types::process ? c.proc.processes.get(process) : nullptr;
-                const auto is_other_process = other_process != nullptr;
+                // The processes of the desktop session (decoy_processes.hpp) are native 64-bit ones.
+                const auto is_decoy_process = !is_current_process && decoy_process_from_handle(process).has_value();
+                const auto is_other_process = other_process != nullptr || is_decoy_process;
                 const auto process_is_wow64 =
-                    is_current_process ? c.proc.is_wow64_process : is_other_process && other_process->is_wow64_process;
+                    is_current_process ? c.proc.is_wow64_process : other_process != nullptr && other_process->is_wow64_process;
                 if (process.bits != 0 && !is_current_process && !is_other_process)
                 {
                     return process == CURRENT_THREAD || process.value.type == handle_types::thread ? STATUS_OBJECT_TYPE_MISMATCH

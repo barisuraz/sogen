@@ -765,6 +765,8 @@ namespace sogen
         // NtAdjustPrivilegesToken changes, one bit per privilege LUID (2..36): enabled / disabled against the default.
         uint64_t privileges_enabled{};
         uint64_t privileges_disabled{};
+        // The boot time the desktop session's processes started from (decoy_processes.hpp), as a FILETIME; 0 until used.
+        int64_t decoy_boot_time{};
         uint32_t initial_thread_id{8};
         uint32_t spawned_thread_count{0};
         handle_store<handle_types::thread, emulator_thread> threads{};

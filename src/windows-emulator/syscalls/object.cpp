@@ -1,3 +1,4 @@
+#include "../decoy_processes.hpp"
 #include "../std_include.hpp"
 #include "../debug_object.hpp"
 #include "../emulator_utils.hpp"
@@ -470,7 +471,7 @@ namespace sogen
                 }
                 case handle_types::process: {
                     if (effective_handle != STEAM_PROCESS_HANDLE && effective_handle != PARENT_PROCESS_HANDLE &&
-                        !c.proc.processes.get(effective_handle))
+                        !c.proc.processes.get(effective_handle) && !decoy_process_from_handle(effective_handle))
                     {
                         return STATUS_INVALID_HANDLE;
                     }
@@ -780,9 +781,11 @@ namespace sogen
                 return container->get_internal_device<named_pipe>() ? STATUS_SUCCESS : STATUS_OBJECT_TYPE_MISMATCH;
             }
             case handle_types::process:
-                // The synthetic Steam process never signals, so a liveness wait times out ("alive").
-                return (h == STEAM_PROCESS_HANDLE || h == PARENT_PROCESS_HANDLE || c.proc.processes.get(h)) ? STATUS_SUCCESS
-                                                                                                            : STATUS_INVALID_HANDLE;
+                // The synthetic Steam process and the processes of the desktop session (decoy_processes.hpp) never signal,
+                // so a liveness wait times out ("alive").
+                return (h == STEAM_PROCESS_HANDLE || h == PARENT_PROCESS_HANDLE || c.proc.processes.get(h) || decoy_process_from_handle(h))
+                           ? STATUS_SUCCESS
+                           : STATUS_INVALID_HANDLE;
 
             case handle_types::managed_thread:
                 return validate_handle_in_store(c.proc.managed_threads);
