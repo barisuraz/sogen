@@ -1057,6 +1057,11 @@ namespace sogen
                 }
             }
 
+            if (this->skip_idle_time())
+            {
+                continue;
+            }
+
             ++this->idle_vcpus_;
 
             // Idle: nothing is ready. Release the kernel lock while pumping UI events
@@ -1094,6 +1099,124 @@ namespace sogen
         if (woken_by_signal)
         {
             this->wake_idle_vcpu();
+        }
+
+        this->idle_host_since_.reset();
+        return true;
+    }
+
+    // A guest whose every thread is blocked does nothing until the earliest deadline among them (a sleep, a wait with a
+    // timeout, a timer). Waiting for it in real time spends the run's wall budget on nothing, and samples sleep or poll
+    // for minutes before they do anything. With SOGEN_TIME_SKIP set, once all vCPUs have had nothing to run for a short
+    // real-time grace (time for the host's own I/O, a socket answer, to arrive) the clock jumps to that deadline: steady
+    // and system time, KUSER_SHARED_DATA and the reference TSC page move together, so GetTickCount, GetSystemTime and
+    // QueryPerformanceCounter all agree that the time passed. A wait without a deadline is never shortened.
+    bool windows_emulator::skip_idle_time()
+    {
+        using host_clock = std::chrono::steady_clock;
+        constexpr auto grace = std::chrono::milliseconds(25);
+        constexpr auto max_skip = std::chrono::hours(1);
+        constexpr uint64_t max_logged_skips = 64;
+
+        if (this->time_skip_state_ < 0)
+        {
+            const char* value = std::getenv("SOGEN_TIME_SKIP");
+            this->time_skip_state_ = (value && *value && std::string_view{value} != "0") ? 1 : 0;
+            if (this->time_skip_state_ == 1)
+            {
+                if (const char* path = std::getenv("SOGEN_TIME_SKIP_LOG"); path && *path)
+                {
+                    this->time_skip_log_ = std::fopen(path, "a");
+                }
+            }
+        }
+
+        if (this->time_skip_state_ != 1 || this->use_relative_time_ || this->should_stop)
+        {
+            return false;
+        }
+
+        // Another vCPU still runs a thread: it may ready one at any moment.
+        if (this->idle_vcpus_.load() + 1 < this->vcpu_count_)
+        {
+            return false;
+        }
+
+        const auto host_now = host_clock::now();
+        if (!this->idle_host_since_)
+        {
+            this->idle_host_since_ = host_now;
+            return false;
+        }
+        if (host_now - *this->idle_host_since_ < grace)
+        {
+            return false;
+        }
+
+        constexpr auto never_min = host_clock::time_point::min();
+        constexpr auto never_max = host_clock::time_point::max();
+        std::optional<host_clock::time_point> earliest{};
+        uint32_t earliest_thread{};
+        for (const auto& thread : this->process.threads | std::views::values)
+        {
+            if (thread.is_terminated() || thread.suspended > 0 || !thread.await_time)
+            {
+                continue;
+            }
+            const auto due = *thread.await_time;
+            if (due == never_min || due == never_max)
+            {
+                continue;
+            }
+            if (!earliest || due < *earliest)
+            {
+                earliest = due;
+                earliest_thread = thread.id;
+            }
+        }
+        for (const auto& timer : this->process.timers | std::views::values)
+        {
+            if (timer.due_time && *timer.due_time != never_min && *timer.due_time != never_max &&
+                (!earliest || *timer.due_time < *earliest))
+            {
+                earliest = *timer.due_time;
+                earliest_thread = 0;
+            }
+        }
+
+        if (!earliest)
+        {
+            return false;
+        }
+
+        const auto guest_now = this->clock_->steady_now();
+        if (*earliest <= guest_now)
+        {
+            return false; // due already: the next pass readies it
+        }
+
+        auto skip = (*earliest - guest_now) + std::chrono::milliseconds(1);
+        if (skip > max_skip)
+        {
+            skip = max_skip;
+        }
+
+        this->clock_->skip(skip);
+        const auto hundred_ns = std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(skip).count();
+        this->process.kusd.advance_reference_time(static_cast<uint64_t>(hundred_ns));
+        this->process.kusd.refresh();
+
+        ++this->time_skips_;
+        this->time_skipped_ += skip;
+        this->idle_host_since_.reset();
+
+        if (this->time_skip_log_ && (this->time_skips_ <= max_logged_skips || (this->time_skips_ % 100) == 0))
+        {
+            std::fprintf(this->time_skip_log_, "{\"skip_ms\":%lld,\"thread\":%u,\"skips\":%llu,\"skipped_ms\":%lld}\n",
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(skip).count()), earliest_thread,
+                         static_cast<unsigned long long>(this->time_skips_),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(this->time_skipped_).count()));
+            std::fflush(this->time_skip_log_);
         }
 
         return true;

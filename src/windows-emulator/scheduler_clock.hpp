@@ -53,7 +53,7 @@ namespace sogen
 
         system_time_point system_now() override
         {
-            return this->inner_->system_now();
+            return this->inner_->system_now() + this->system_offset_;
         }
 
         steady_time_point steady_now() override
@@ -86,9 +86,24 @@ namespace sogen
             this->counter_offset_ = counter - this->inner_->timestamp_counter();
         }
 
+        // Time that passed with every guest thread blocked, skipped instead of waited for (SOGEN_TIME_SKIP): steady and
+        // system time both move on by it, as they would have on the host. A reading already taken in the current
+        // scheduling pass moves too. The host TSC does not: a guest that reads RDTSC itself still sees the real rate.
+        void skip(const steady_duration duration)
+        {
+            this->steady_offset_ += duration;
+            this->system_offset_ += std::chrono::duration_cast<system_duration>(duration);
+            auto& snapshot = current();
+            if (snapshot.owner == this && snapshot.now)
+            {
+                *snapshot.now += duration;
+            }
+        }
+
       private:
         std::unique_ptr<utils::clock> inner_{};
         steady_duration steady_offset_{};
+        system_duration system_offset_{};
         uint64_t counter_offset_{};
     };
 }

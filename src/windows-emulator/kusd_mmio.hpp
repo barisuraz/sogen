@@ -82,6 +82,10 @@ namespace sogen
 
         void refresh();
 
+        // Moves the reference time of the TSC page on by skipped time (100 ns units), so QueryPerformanceCounter, read in
+        // user mode from the page, agrees with a clock that skipped it. No-op without the page.
+        void advance_reference_time(uint64_t hundred_ns);
+
       private:
         memory_manager* memory_{};
         utils::clock* clock_{};

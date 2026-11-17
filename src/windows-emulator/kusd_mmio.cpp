@@ -435,6 +435,25 @@ namespace sogen
         }
     }
 
+    void kusd_mmio::advance_reference_time(const uint64_t hundred_ns)
+    {
+        if (!this->reference_tsc_scale_ || !this->registered_)
+        {
+            return;
+        }
+
+        const std::scoped_lock lock(this->mutex_);
+        this->reference_tsc_offset_ += static_cast<int64_t>(hundred_ns);
+        // A reader compares the sequence before and after it reads the page: a new value makes it read again. 0 would mean
+        // no page.
+        this->reference_tsc_sequence_ = this->reference_tsc_sequence_ >= UINT32_MAX - 1 ? 1 : this->reference_tsc_sequence_ + 1;
+        const reference_tsc_page_layout page{.tsc_sequence = this->reference_tsc_sequence_,
+                                             .reserved = 0,
+                                             .tsc_scale = this->reference_tsc_scale_,
+                                             .tsc_offset = this->reference_tsc_offset_};
+        this->memory_->write_memory(REFERENCE_TSC_PAGE_ADDRESS, &page, sizeof(page));
+    }
+
     void kusd_mmio::map_reference_tsc_page()
     {
         if (!this->reference_tsc_scale_)

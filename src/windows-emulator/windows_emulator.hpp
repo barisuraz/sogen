@@ -307,6 +307,13 @@ namespace sogen
         std::condition_variable idle_wakeup_cv_{};
         uint32_t pending_idle_wakeups_{};
         std::atomic<uint32_t> idle_vcpus_{0};
+
+        // SOGEN_TIME_SKIP state: -1 not read yet, 0 off, 1 on; since when the vCPUs have had nothing to run; the log.
+        int time_skip_state_{-1};
+        std::optional<std::chrono::steady_clock::time_point> idle_host_since_{};
+        uint64_t time_skips_{};
+        std::chrono::steady_clock::duration time_skipped_{};
+        FILE* time_skip_log_{};
         std::mutex pending_event_signals_mutex_{};
         std::map<uint64_t, uint32_t> pending_event_signals_{};
 
@@ -657,6 +664,10 @@ namespace sogen
         }
 
         void wake_idle_vcpu();
+
+        // SOGEN_TIME_SKIP: with every guest thread blocked, jump the clock to the earliest finite deadline instead of
+        // waiting for it in real time (see skip_idle_time). True when it moved the clock.
+        bool skip_idle_time();
         // Wakes an idle vCPU, or the next one to go idle, to look for threads that can run. For host threads that make a
         // parked guest thread runnable, such as one ending a GPU wait.
         void credit_idle_wakeup();
