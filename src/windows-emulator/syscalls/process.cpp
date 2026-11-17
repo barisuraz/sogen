@@ -703,10 +703,11 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                const emulator_object<USHORT> info{c.emu, process_information};
-                info.access([](USHORT& group) {
-                    group = 0; // The process belongs to processor group 0.
-                });
+                constexpr USHORT group = 0; // The process belongs to processor group 0.
+                if (!c.emu.try_write_memory(process_information, &group, sizeof(group)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
                 return STATUS_SUCCESS;
             }
@@ -722,8 +723,11 @@ namespace sogen
                 }
 
                 // Read the policy type from the input buffer using safe emulator memory access
-                const emulator_object<PROCESS_MITIGATION_POLICY> policy_obj{c.emu, process_information};
-                const auto policy = policy_obj.read();
+                PROCESS_MITIGATION_POLICY policy{};
+                if (!c.emu.try_read_memory(process_information, &policy, sizeof(policy)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
                 // We only support querying ProcessDynamicCodePolicy
                 if (policy != ProcessDynamicCodePolicy)
@@ -861,7 +865,11 @@ namespace sogen
                 device_map_query_ex response{};
                 if (process_information_length == sizeof(response))
                 {
-                    response.flags = emulator_object<ULONG>{c.emu, process_information + offsetof(device_map_query_ex, flags)}.read();
+                    if (!c.emu.try_read_memory(process_information + offsetof(device_map_query_ex, flags), &response.flags,
+                                               sizeof(response.flags)))
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
                     if (response.flags & ~1u)
                     {
                         return STATUS_INVALID_PARAMETER;
@@ -877,7 +885,10 @@ namespace sogen
                     response.query.drive_map |= 1u << index;
                     response.query.drive_types[index] = c.win_emu.file_sys.drive_type(drive);
                 }
-                c.emu.write_memory(process_information, &response, process_information_length);
+                if (!c.emu.try_write_memory(process_information, &response, process_information_length))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
                 return_length.write_if_valid(process_information_length);
                 return STATUS_SUCCESS;
             }
@@ -935,17 +946,40 @@ namespace sogen
                 }
             }
 
-            case ProcessImageInformation:
+            case ProcessImageInformation: {
+                // The answer goes to the caller's buffer: an unwritable one is STATUS_ACCESS_VIOLATION, as on Windows.
+                if (process_information_length >= sizeof(SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>))
+                {
+                    const SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>> probe{};
+                    if (!c.emu.try_write_memory(process_information, &probe, sizeof(probe)))
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                }
+
                 return handle_query<SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>>(
                     c.emu, process_information, process_information_length, return_length,
                     [&](SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>& i) {
                         const auto& mod = *c.win_emu.mod_manager.executable;
 
-                        const emulator_object<PEDosHeader_t> dos_header_obj{c.emu, mod.image_base};
-                        const auto dos_header = dos_header_obj.read();
-
-                        const emulator_object<PENTHeaders_t<uint64_t>> nt_headers_obj{c.emu, mod.image_base + dos_header.e_lfanew};
-                        const auto nt_headers = nt_headers_obj.read();
+                        PEDosHeader_t dos_header{};
+                        PENTHeaders_t<uint64_t> nt_headers{};
+                        if (!c.emu.try_read_memory(mod.image_base, &dos_header, sizeof(dos_header)) ||
+                            !c.emu.try_read_memory(mod.image_base + dos_header.e_lfanew, &nt_headers, sizeof(nt_headers)))
+                        {
+                            i = {};
+                            i.MaximumStackSize = mod.size_of_stack_reserve ? mod.size_of_stack_reserve : (1ULL << 20);
+                            i.CommittedStackSize = mod.size_of_stack_commit ? mod.size_of_stack_commit : 0x1000;
+                            i.SubSystemType = 3; // IMAGE_SUBSYSTEM_WINDOWS_CUI, as the child-process answer
+                            i.SubSystemMajorVersion = 6;
+                            i.MajorOperatingSystemVersion = 6;
+                            i.ImageCharacteristics = mod.characteristics;
+                            i.DllCharacteristics = mod.dll_characteristics;
+                            i.Machine = static_cast<PEMachineType>(mod.machine);
+                            i.ImageContainsCode = TRUE;
+                            i.ImageFileSize = static_cast<ULONG>(mod.size_of_image);
+                            return;
+                        }
 
                         const auto& file_header = nt_headers.FileHeader;
                         const auto& optional_header = nt_headers.OptionalHeader;
@@ -967,6 +1001,7 @@ namespace sogen
                         i.LoaderFlags = optional_header.LoaderFlags;
                         i.CheckSum = optional_header.CheckSum;
                     });
+            }
 
             case ProcessQuotaLimits: {
                 constexpr uint32_t quota_limits32_size = sizeof(EMU_QUOTA_LIMITS<EmulatorTraits<Emu32>>);
@@ -1052,10 +1087,27 @@ namespace sogen
             }
 
             case ProcessImageFileNameWin32: {
-                const auto peb = c.proc.peb64.read();
-                emulator_object<RTL_USER_PROCESS_PARAMETERS64> proc_params{c.emu, peb.ProcessParameters};
-                const auto params = proc_params.read();
-                const auto length = params.ImagePathName.Length + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + 2;
+                // Read through the PEB and the process parameters (the guest's spelling of its path); when that memory
+                // is gone, the executable's own path.
+                std::u16string image_path{};
+                PEB64 peb{};
+                RTL_USER_PROCESS_PARAMETERS64 params{};
+                if (c.emu.try_read_memory(c.proc.peb64.value(), &peb, sizeof(peb)) &&
+                    c.emu.try_read_memory(peb.ProcessParameters, &params, sizeof(params)) && params.ImagePathName.Buffer)
+                {
+                    image_path.resize(params.ImagePathName.Length / sizeof(char16_t));
+                    if (!c.emu.try_read_memory(params.ImagePathName.Buffer, image_path.data(), image_path.size() * sizeof(char16_t)))
+                    {
+                        image_path.clear();
+                    }
+                }
+                if (image_path.empty() && c.win_emu.mod_manager.executable)
+                {
+                    image_path = c.win_emu.mod_manager.executable->module_path.u16string();
+                }
+
+                const auto string_bytes = image_path.size() * sizeof(char16_t);
+                const auto length = string_bytes + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + 2;
 
                 if (return_length)
                 {
@@ -1067,15 +1119,17 @@ namespace sogen
                     return STATUS_BUFFER_OVERFLOW;
                 }
 
-                const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> info{c.emu, process_information};
-                info.access([&](UNICODE_STRING<EmulatorTraits<Emu64>>& str) {
-                    const auto buffer_start = static_cast<uint64_t>(process_information) + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
-                    const auto string = read_unicode_string(c.emu, params.ImagePathName);
-                    c.emu.write_memory(buffer_start, string.c_str(), (string.size() + 1) * 2);
-                    str.Length = params.ImagePathName.Length;
-                    str.MaximumLength = str.Length;
-                    str.Buffer = buffer_start;
-                });
+                const auto buffer_start = static_cast<uint64_t>(process_information) + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
+                const UNICODE_STRING<EmulatorTraits<Emu64>> str{
+                    .Length = static_cast<USHORT>(string_bytes),
+                    .MaximumLength = static_cast<USHORT>(string_bytes),
+                    .Buffer = buffer_start,
+                };
+                if (!c.emu.try_write_memory(buffer_start, image_path.c_str(), string_bytes + sizeof(char16_t)) ||
+                    !c.emu.try_write_memory(process_information, &str, sizeof(str)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
                 return STATUS_SUCCESS;
             }
