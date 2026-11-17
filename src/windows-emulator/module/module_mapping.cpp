@@ -568,8 +568,15 @@ namespace sogen
 
                 if (section.SizeOfRawData > 0)
                 {
-                    const auto* source_ptr = buffer.get_pointer_for_range(section.PointerToRawData, size_of_data);
-                    memory.write_memory(target_ptr, source_ptr, size_of_data);
+                    // A section whose raw data starts in the file but runs past its end (a truncated file) gets the
+                    // bytes the file has; the rest of the section stays zero, as Windows maps it. Raw data that starts
+                    // past the end of the file still fails the map.
+                    const auto file_size = buffer.get_buffer().size();
+                    const auto available = section.PointerToRawData < file_size
+                                               ? std::min<size_t>(size_of_data, file_size - section.PointerToRawData)
+                                               : size_of_data;
+                    const auto* source_ptr = buffer.get_pointer_for_range(section.PointerToRawData, available);
+                    memory.write_memory(target_ptr, source_ptr, available);
                 }
 
                 const auto permissions = get_section_permissions(section, nt_headers.FileHeader.Machine);
