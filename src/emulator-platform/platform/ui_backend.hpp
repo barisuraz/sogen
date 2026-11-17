@@ -230,5 +230,7 @@ namespace sogen
     std::unique_ptr<ui_backend> create_default_ui_backend();
     std::unique_ptr<ui_backend> create_sdl_ui_backend();
     std::unique_ptr<ui_backend> create_web_ui_backend();
+    // Stands in for a user in an unattended run: see auto_input_ui_backend.cpp (SOGEN_AUTO_INPUT).
+    std::unique_ptr<ui_backend> create_auto_input_ui_backend();
 
 } // namespace sogen
