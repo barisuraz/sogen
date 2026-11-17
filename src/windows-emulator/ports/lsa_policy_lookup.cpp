@@ -2,6 +2,7 @@
 #include "lsa_policy_lookup.hpp"
 
 #include "binary_writer.hpp"
+#include "ndr_cursor.hpp"
 #include "../registry/registry_utils.hpp"
 #include "../windows_emulator.hpp"
 
@@ -23,6 +24,61 @@ namespace sogen
         constexpr ULONG k_get_user_name_reply_size_64 = 0x8C;
 
         constexpr uint32_t k_lsa_max_referenced_domains = 0x20;
+        constexpr uint32_t k_lsar_lookup_privilege_value_procedure = 31;
+        constexpr NTSTATUS k_status_no_such_privilege = static_cast<NTSTATUS>(0xC0000060);
+
+        // The privilege names of winnt.h and the LUIDs Windows gives them (SE_*_PRIVILEGE, LowPart; HighPart 0).
+        constexpr std::array<std::pair<std::u16string_view, uint32_t>, 35> k_privileges = {{
+            {u"SeCreateTokenPrivilege", 2},
+            {u"SeAssignPrimaryTokenPrivilege", 3},
+            {u"SeLockMemoryPrivilege", 4},
+            {u"SeIncreaseQuotaPrivilege", 5},
+            {u"SeMachineAccountPrivilege", 6},
+            {u"SeTcbPrivilege", 7},
+            {u"SeSecurityPrivilege", 8},
+            {u"SeTakeOwnershipPrivilege", 9},
+            {u"SeLoadDriverPrivilege", 10},
+            {u"SeSystemProfilePrivilege", 11},
+            {u"SeSystemtimePrivilege", 12},
+            {u"SeProfileSingleProcessPrivilege", 13},
+            {u"SeIncreaseBasePriorityPrivilege", 14},
+            {u"SeCreatePagefilePrivilege", 15},
+            {u"SeCreatePermanentPrivilege", 16},
+            {u"SeBackupPrivilege", 17},
+            {u"SeRestorePrivilege", 18},
+            {u"SeShutdownPrivilege", 19},
+            {u"SeDebugPrivilege", 20},
+            {u"SeAuditPrivilege", 21},
+            {u"SeSystemEnvironmentPrivilege", 22},
+            {u"SeChangeNotifyPrivilege", 23},
+            {u"SeRemoteShutdownPrivilege", 24},
+            {u"SeUndockPrivilege", 25},
+            {u"SeSyncAgentPrivilege", 26},
+            {u"SeEnableDelegationPrivilege", 27},
+            {u"SeManageVolumePrivilege", 28},
+            {u"SeImpersonatePrivilege", 29},
+            {u"SeCreateGlobalPrivilege", 30},
+            {u"SeTrustedCredManAccessPrivilege", 31},
+            {u"SeRelabelPrivilege", 32},
+            {u"SeIncreaseWorkingSetPrivilege", 33},
+            {u"SeTimeZonePrivilege", 34},
+            {u"SeCreateSymbolicLinkPrivilege", 35},
+            {u"SeDelegateSessionUserImpersonatePrivilege", 36},
+        }};
+
+        std::optional<uint32_t> privilege_luid(const std::u16string_view name)
+        {
+            const auto lower = [](const char16_t ch) { return ch >= u'A' && ch <= u'Z' ? static_cast<char16_t>(ch - u'A' + u'a') : ch; };
+            for (const auto& [known, luid] : k_privileges)
+            {
+                if (known.size() == name.size() &&
+                    std::equal(known.begin(), known.end(), name.begin(), [&](const char16_t a, const char16_t b) { return lower(a) == lower(b); }))
+                {
+                    return luid;
+                }
+            }
+            return std::nullopt;
+        }
         constexpr uint32_t k_sid_type_user = 1;
         constexpr uint32_t k_policy_lookup_account_procedure = 3;
         constexpr uint32_t k_sspi_get_user_name_procedure = 15;
@@ -175,6 +231,8 @@ namespace sogen
                         return handle_query_policy(win_emu, c, writer);
                     case 57:
                         return handle_lookup_sids(win_emu, c, writer);
+                    case k_lsar_lookup_privilege_value_procedure:
+                        return handle_lookup_privilege_value(win_emu, c, writer);
                     default:
                         return STATUS_NOT_SUPPORTED;
                     }
@@ -293,6 +351,40 @@ namespace sogen
                 writer.pad(select_by_pointer_size(writer, k_open_policy_reply_size_32, k_open_policy_reply_size_64));
                 writer.write_at(reply_offset + 0x04, k_policy_context_uuid.data(), k_policy_context_uuid.size());
 
+                return STATUS_SUCCESS;
+            }
+
+            // LsarLookupPrivilegeValue (MS-LSAD 3.1.4.8.1): [in] policy handle, [in] RPC_UNICODE_STRING name; [out] LUID.
+            // LookupPrivilegeValueW goes through it; without it every caller that enables a privilege by name failed.
+            static NTSTATUS handle_lookup_privilege_value(windows_emulator& win_emu, const lpc_request_context& c,
+                                                          utils::aligned_binary_writer& writer)
+            {
+                const auto request = read_rpc_request(win_emu.memory, c);
+                ndr_cursor cursor{.bytes = request, .pointer_size = writer.pointer_size()};
+
+                uint32_t handle_attributes{};
+                std::vector<uint8_t> handle_uuid{};
+                uint16_t length{};
+                uint16_t maximum_length{};
+                uint64_t referent{};
+                std::u16string name{};
+                // The string struct holds a pointer, so it is aligned like one (4 in NDR, 8 in NDR64).
+                if (!cursor.read_u32(handle_attributes) || !cursor.read_bytes(16, handle_uuid) ||
+                    !cursor.align_to(writer.pointer_size()) || !cursor.read_u16(length) ||
+                    !cursor.read_u16(maximum_length) || !cursor.read_pointer(referent) || (referent && !cursor.read_ndr_string(name)))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (name.size() > length / sizeof(char16_t))
+                {
+                    name.resize(length / sizeof(char16_t));
+                }
+
+                const auto luid = privilege_luid(name);
+                writer.write<uint32_t>(luid.value_or(0));
+                writer.write<uint32_t>(0);
+                writer.write(luid ? STATUS_SUCCESS : k_status_no_such_privilege);
                 return STATUS_SUCCESS;
             }
 
