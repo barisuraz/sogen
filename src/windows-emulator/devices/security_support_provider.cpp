@@ -156,7 +156,7 @@ namespace sogen
 
             std::optional<provider_algorithm> find_provider_algorithm(const std::u16string_view name)
             {
-                const std::array<provider_algorithm, 11> algorithms{{
+                const std::array<provider_algorithm, 17> algorithms{{
                     {.name = u"SHA1", .abbreviation = u"A1", .response = sha256_output_data, .name_size = 0x10, .interface_id = 2},
                     {.name = u"SHA256", .abbreviation = u"A2", .response = sha256_output_data, .name_size = 0x10, .interface_id = 2},
                     {.name = u"SHA384", .abbreviation = u"A3", .response = sha256_output_data, .name_size = 0x10, .interface_id = 2},
@@ -190,6 +190,15 @@ namespace sogen
                     {.name = u"MD2", .abbreviation = u"2", .response = md5_output_data, .name_size = 0x08, .interface_id = 2},
                     {.name = u"MD4", .abbreviation = u"4", .response = md5_output_data, .name_size = 0x08, .interface_id = 2},
                     {.name = u"MD5", .abbreviation = u"5", .response = md5_output_data, .name_size = 0x08, .interface_id = 2},
+                    // The other ciphers bcryptprimitives registers (CRYPT_CIPHER_INTERFACE). Without them an open fell back to the
+                    // RNG answer and failed with STATUS_NOT_SUPPORTED, and with it every CryptoAPI 3DES, DES and RC2 key
+                    // (rsaenh runs on CNG): .NET's TripleDESCryptoServiceProvider and PasswordDeriveBytes.CryptDeriveKey.
+                    {.name = u"3DES", .abbreviation = u"ES", .response = sha256_output_data, .name_size = 0x10, .interface_id = 1},
+                    {.name = u"3DES_112", .abbreviation = u"ES", .response = ecdsa_p256_output_data, .name_size = 0x18, .interface_id = 1},
+                    {.name = u"DES", .abbreviation = u"S", .response = sha256_output_data, .name_size = 0x10, .interface_id = 1},
+                    {.name = u"DESX", .abbreviation = u"SX", .response = sha256_output_data, .name_size = 0x10, .interface_id = 1},
+                    {.name = u"RC2", .abbreviation = u"2", .response = md5_output_data, .name_size = 0x08, .interface_id = 1},
+                    {.name = u"RC4", .abbreviation = u"4", .response = md5_output_data, .name_size = 0x08, .interface_id = 1},
                 }};
 
                 for (const auto& algorithm : algorithms)
