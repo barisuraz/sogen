@@ -1416,9 +1416,10 @@ namespace sogen
                 [[fallthrough]];
 
             default:
-                c.win_emu.log.error("Unsupported system info class: 0x%X\n", info_class);
-                c.emu.stop();
-                return STATUS_NOT_SUPPORTED;
+                // Windows answers a class it does not serve with STATUS_INVALID_INFO_CLASS and the caller carries on;
+                // ending the run here stopped samples that probe classes newer than the emulated build.
+                c.win_emu.log.warn("Unsupported system info class: 0x%X\n", info_class);
+                return STATUS_INVALID_INFO_CLASS;
             }
         }
 
