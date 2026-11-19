@@ -93,10 +93,14 @@ namespace sogen
                            : STATUS_UNSUCCESSFUL;
             }
 
-            // Takes the parts of new_wow64_context that its ContextFlags select, as SetThreadContext does.
+            // Takes the parts of new_wow64_context that its ContextFlags select, as SetThreadContext does. The rest of the
+            // thread's context stays valid, so the flags it already had are kept: wow64cpu reloads a reset context by its
+            // flags, and a context left with CONTEXT_INTEGER alone (a RunPE loader setting only EAX) started the thread
+            // at EIP 0 with ESP 0. Only the parts this merge handles are added: a flag for state it does not keep
+            // (CONTEXT_XSTATE, exception-reporting bits) must not stay on the saved context.
             void merge_wow64_context(WOW64_CONTEXT& merged_context, const WOW64_CONTEXT& new_wow64_context)
             {
-                merged_context.ContextFlags = new_wow64_context.ContextFlags;
+                merged_context.ContextFlags |= new_wow64_context.ContextFlags & CONTEXT32_ALL;
 
                 if ((new_wow64_context.ContextFlags & CONTEXT_DEBUG_REGISTERS_32) == CONTEXT_DEBUG_REGISTERS_32)
                 {
