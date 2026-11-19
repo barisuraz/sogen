@@ -75,9 +75,12 @@ namespace sogen
 
         emulator_allocator create_allocator(memory_manager& memory, const size_t size, const bool is_wow64_process)
         {
-            uint64_t default_allocation_base =
-                (is_wow64_process == true) ? DEFAULT_ALLOCATION_ADDRESS_32BIT : DEFAULT_ALLOCATION_ADDRESS_64BIT;
-            const uint64_t base = memory.allocate_memory(size, memory_permission::read_write, false, default_allocation_base);
+            // A WOW64 process's PEBs and parameters go top-down below KUSER_SHARED_DATA, as on Windows. Bottom-up they
+            // landed right after a 0x400000 image, so a RunPE loader could not map a larger payload at the target's
+            // base after unmapping it.
+            const uint64_t base = is_wow64_process
+                                      ? memory.allocate_memory_top_down(size, memory_permission::read_write, WOW64_SYSTEM_HIGHEST_ADDRESS)
+                                      : memory.allocate_memory(size, memory_permission::read_write, false, DEFAULT_ALLOCATION_ADDRESS_64BIT);
 
             if (!base)
             {

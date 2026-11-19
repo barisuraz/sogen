@@ -1296,6 +1296,84 @@ namespace sogen
         }
     }
 
+    uint64_t memory_manager::find_free_allocation_base_top_down(const size_t size, uint64_t highest_address,
+                                                                uint64_t lowest_address) const
+    {
+        if (size == 0)
+        {
+            return 0;
+        }
+
+        lowest_address = std::max<uint64_t>(lowest_address, MIN_ALLOCATION_ADDRESS);
+        highest_address = std::min<uint64_t>(highest_address, this->get_maximum_allocation_address());
+        if (highest_address < lowest_address || highest_address - lowest_address + 1 < size)
+        {
+            return 0;
+        }
+
+        // Exclusive end of the next candidate. Regions in reserved_regions_ are sorted and never overlap, so the
+        // last region starting below a candidate's end is the only one that can overlap it.
+        uint64_t top = highest_address + 1;
+        while (top - lowest_address >= size)
+        {
+            const auto candidate = align_down(top - size, ALLOCATION_GRANULARITY);
+            if (candidate < lowest_address)
+            {
+                return 0;
+            }
+
+            auto region = this->reserved_regions_.lower_bound(candidate + size);
+            if (region == this->reserved_regions_.begin())
+            {
+                return candidate;
+            }
+            --region;
+            if (region->first + region->second.length <= candidate)
+            {
+                return candidate;
+            }
+
+            top = region->first;
+            if (top < lowest_address)
+            {
+                return 0;
+            }
+        }
+
+        return 0;
+    }
+
+    uint64_t memory_manager::allocate_memory_top_down(const size_t size, const nt_memory_permission permissions,
+                                                      const uint64_t highest_address)
+    {
+        // allocate_memory with the pick as both start and ceiling claims exactly that base (it confirms the pick at
+        // the host level); a host mapping in the way moves the next pick one granule lower.
+        uint64_t top = highest_address;
+        for (size_t attempt = 0; attempt <= max_host_reserved_retries; ++attempt)
+        {
+            const auto base = this->find_free_allocation_base_top_down(size, top);
+            if (!base)
+            {
+                return 0;
+            }
+
+            const auto allocated =
+                this->allocate_memory(size, permissions, false, base, memory_region_kind::private_allocation, base + size - 1);
+            if (allocated)
+            {
+                return allocated;
+            }
+
+            if (base + size - 1 < MIN_ALLOCATION_ADDRESS + ALLOCATION_GRANULARITY)
+            {
+                return 0;
+            }
+            top = base + size - 1 - ALLOCATION_GRANULARITY;
+        }
+
+        return 0;
+    }
+
     void memory_manager::register_fixed_guest_range(const uint64_t address, const size_t size)
     {
         this->memory_->register_fixed_guest_range(address, size);

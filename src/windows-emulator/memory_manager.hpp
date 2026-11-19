@@ -22,6 +22,9 @@ namespace sogen
     constexpr auto MAX_ALLOCATION_END_EXCL = MAX_ALLOCATION_ADDRESS + 1ULL;
     constexpr auto DEFAULT_ALLOCATION_ADDRESS_64BIT = 0x100000000ULL;
     constexpr auto DEFAULT_ALLOCATION_ADDRESS_32BIT = 0x10000ULL;
+    // Highest address of a WOW64 process's PEBs, TEBs, native stacks and USER tables: placed top-down below
+    // KUSER_SHARED_DATA (0x7FFE0000) as on Windows, under 2 GB even for large-address-aware images.
+    constexpr auto WOW64_SYSTEM_HIGHEST_ADDRESS = 0x7FFDFFFFULL;
 
     enum class memory_region_kind : uint8_t
     {
@@ -178,6 +181,13 @@ namespace sogen
         uint64_t find_free_allocation_base(size_t size, uint64_t start = 0) const;
         uint64_t find_free_allocation_base(size_t size, uint64_t start, uint64_t alignment, uint64_t lowest_address,
                                            uint64_t highest_address) const;
+
+        // The highest free, granularity-aligned base for size bytes that ends at or below highest_address (0 if none).
+        uint64_t find_free_allocation_base_top_down(size_t size, uint64_t highest_address,
+                                                    uint64_t lowest_address = MIN_ALLOCATION_ADDRESS) const;
+
+        // allocate_memory at the highest free base at or below highest_address (0 if none).
+        uint64_t allocate_memory_top_down(size_t size, nt_memory_permission permissions, uint64_t highest_address);
 
         // find_free_allocation_base, plus a confirmation that the pick is free at the host level and not
         // merely per sogen's own bookkeeping, re-picking past any foreign host mapping that claimed it

@@ -689,10 +689,16 @@ namespace sogen
         const auto actual_gs_size =
             static_cast<size_t>((required_gs_size > GS_SEGMENT_SIZE) ? page_align_up(required_gs_size) : GS_SEGMENT_SIZE);
 
-        // Allocate GS segment to hold both TEB32 and TEB64 for WOW64 process
+        // Allocate GS segment to hold both TEB32 and TEB64 for WOW64 process. Like the PEB, top-down below
+        // KUSER_SHARED_DATA as on Windows (MmCreateTeb), so nothing early sits right after the image.
+        const auto gs_base = memory.allocate_memory_top_down(actual_gs_size, memory_permission::read_write, WOW64_SYSTEM_HIGHEST_ADDRESS);
+        if (gs_base == 0)
+        {
+            throw std::runtime_error("Failed to allocate the WOW64 TEB segment");
+        }
         this->gs_segment = emulator_allocator{
             memory,
-            memory.allocate_memory(actual_gs_size, memory_permission::read_write),
+            gs_base,
             actual_gs_size,
         };
 
@@ -700,7 +706,8 @@ namespace sogen
         this->teb64 = this->gs_segment->reserve<TEB64>();
 
         // Allocate memory for native stack + WOW64_CPURESERVED structure
-        this->stack_base = memory.allocate_memory(WOW64_NATIVE_STACK_SIZE, memory_permission::read_write);
+        this->stack_base = memory.allocate_memory_top_down(WOW64_NATIVE_STACK_SIZE, memory_permission::read_write,
+                                                           WOW64_SYSTEM_HIGHEST_ADDRESS);
         if (this->stack_base == 0)
         {
             throw std::runtime_error("Failed to allocate native stack + WOW64_CPURESERVED memory region");

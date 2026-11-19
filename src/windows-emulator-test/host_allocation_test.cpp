@@ -217,6 +217,65 @@ namespace sogen::test
         ASSERT_EQ(mm.find_free_allocation_base(0x1000, base + ALLOCATION_GRANULARITY), base + reserved_size);
     }
 
+    // WOW64 PEBs, TEBs and native stacks (allocate_memory_top_down): the highest free aligned base at or below the ceiling.
+    TEST(HostAllocationTest, FindFreeBaseTopDownTakesTheHighestFit)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr uint64_t ceiling = WOW64_SYSTEM_HIGHEST_ADDRESS;
+        constexpr size_t size = 0x30000;
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(size, ceiling), (ceiling + 1 - size) & ~(ALLOCATION_GRANULARITY - 1));
+    }
+
+    TEST(HostAllocationTest, FindFreeBaseTopDownStepsBelowAStraddlingRegion)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        // Occupies the top 0x20000 below the ceiling's granule, and one more below it.
+        constexpr uint64_t blocked = 0x7FFA0000;
+        ASSERT_TRUE(mm.allocate_memory(blocked, 0x40000, nt_memory_permission{memory_permission::read_write}, true));
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(0x20000, WOW64_SYSTEM_HIGHEST_ADDRESS), blocked - 0x20000);
+    }
+
+    TEST(HostAllocationTest, FindFreeBaseTopDownUsesAnExactGapBetweenRegions)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr uint64_t gap = 0x50000000;
+        ASSERT_TRUE(mm.allocate_memory(gap + 0x20000, 0x10000, nt_memory_permission{memory_permission::read_write}, true));
+        ASSERT_TRUE(mm.allocate_memory(gap - 0x10000, 0x10000, nt_memory_permission{memory_permission::read_write}, true));
+        // Adjacent on both sides: [gap, gap + 0x20000) fits exactly.
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(0x20000, gap + 0x20000 - 1), gap);
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(0x30000, gap + 0x20000 - 1), gap - 0x40000);
+    }
+
+    TEST(HostAllocationTest, FindFreeBaseTopDownReturnsZeroWhenNothingFits)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(0x30000, MIN_ALLOCATION_ADDRESS + 0x1FFFF), 0u);
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(0x10000, 0x5FFFF, 0x60000), 0u);
+        ASSERT_EQ(mm.find_free_allocation_base_top_down(0, WOW64_SYSTEM_HIGHEST_ADDRESS), 0u);
+    }
+
+    TEST(HostAllocationTest, AllocateTopDownClaimsTheHighestFit)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr size_t size = 0x20000;
+        const auto expected = mm.find_free_allocation_base_top_down(size, WOW64_SYSTEM_HIGHEST_ADDRESS);
+        ASSERT_NE(expected, 0u);
+        ASSERT_EQ(mm.allocate_memory_top_down(size, nt_memory_permission{memory_permission::read_write}, WOW64_SYSTEM_HIGHEST_ADDRESS),
+                  expected);
+        ASSERT_EQ(mm.allocate_memory_top_down(size, nt_memory_permission{memory_permission::read_write}, WOW64_SYSTEM_HIGHEST_ADDRESS),
+                  expected - size);
+    }
+
     // The contract the wow64cpu.dll pre-search in map_module_from_data relies on: the start address is
     // only a hint, so a pick for a 32-bit-reachable module must carry the ceiling explicitly.
     TEST(HostAllocationTest, FindFreeHostBaseWithBelow4GbCeilingReturnsZeroWhenLowArenaIsFull)

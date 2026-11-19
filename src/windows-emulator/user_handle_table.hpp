@@ -30,10 +30,10 @@ namespace sogen
             next_free_index_ = 1;
 
             const auto server_info_size = static_cast<size_t>(page_align_up(sizeof(USER_SERVERINFO)));
-            server_info_addr_ = this->allocate_memory(server_info_size, memory_permission::read);
+            server_info_addr_ = this->allocate_memory(server_info_size, memory_permission::read, true);
 
             const auto display_info_size = static_cast<size_t>(page_align_up(sizeof(USER_DISPINFO)));
-            display_info_addr_ = this->allocate_memory(display_info_size, memory_permission::read);
+            display_info_addr_ = this->allocate_memory(display_info_size, memory_permission::read, true);
 
             const emulator_object<USER_SERVERINFO> srv_obj(*memory_, server_info_addr_);
             srv_obj.access([&](USER_SERVERINFO& srv) {
@@ -81,10 +81,10 @@ namespace sogen
             });
 
             const auto handle_table_size = static_cast<size_t>(page_align_up(sizeof(USER_HANDLEENTRY) * MAX_HANDLES));
-            handle_table_addr_ = this->allocate_memory(handle_table_size, memory_permission::read);
+            handle_table_addr_ = this->allocate_memory(handle_table_size, memory_permission::read, true);
 
             const auto wnd_message_bits_size = static_cast<size_t>(page_align_up(get_wnd_message_bits_allocation_size()));
-            wnd_message_bits_addr_ = this->allocate_memory(wnd_message_bits_size, memory_permission::read);
+            wnd_message_bits_addr_ = this->allocate_memory(wnd_message_bits_size, memory_permission::read, true);
             wnd_message_bits_addrs_.fill(0);
 
             uint64_t wnd_message_bits_cursor = wnd_message_bits_addr_;
@@ -343,8 +343,15 @@ namespace sogen
             }
         }
 
-        uint64_t allocate_memory(const size_t size, const nt_memory_permission permissions)
+        // process_tables: the tables set up with the process (server info, display info, handle table, message bits).
+        // In a WOW64 process they go top-down below KUSER_SHARED_DATA with the PEB (process_context.cpp,
+        // create_allocator), so they do not follow the image. USER objects keep the bottom-up default.
+        uint64_t allocate_memory(const size_t size, const nt_memory_permission permissions, const bool process_tables = false)
         {
+            if (this->is_wow64_process_ && process_tables)
+            {
+                return memory_->allocate_memory_top_down(size, permissions, WOW64_SYSTEM_HIGHEST_ADDRESS);
+            }
             const auto allocation_base = this->is_wow64_process_ ? DEFAULT_ALLOCATION_ADDRESS_32BIT : DEFAULT_ALLOCATION_ADDRESS_64BIT;
             const auto base = memory_->find_free_allocation_base(size, allocation_base);
             return memory_->allocate_memory(size, permissions, false, base);
