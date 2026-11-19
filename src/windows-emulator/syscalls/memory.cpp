@@ -854,6 +854,13 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            if (commit && !reserve && c.win_emu.memory.overlaps_reserved_region(potential_base, static_cast<size_t>(allocation_bytes)))
+            {
+                // a commit inside reserved memory that could not be made (it spans reservations, or the region
+                // cannot be committed): Windows answers STATUS_CONFLICTING_ADDRESSES and allocates nothing
+                return STATUS_CONFLICTING_ADDRESSES;
+            }
+
             c.win_emu.callbacks.on_memory_allocate(potential_base, allocation_bytes, *protection, false);
 
             const auto kind = placeholder ? memory_region_kind::placeholder : memory_region_kind::private_allocation;

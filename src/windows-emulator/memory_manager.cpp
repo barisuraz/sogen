@@ -839,7 +839,9 @@ namespace sogen
 
         if (region_end < end)
         {
-            throw std::runtime_error("Cross region commit not supported yet!");
+            // Windows refuses a commit that spans more than one reservation (STATUS_CONFLICTING_ADDRESSES); callers
+            // such as the Go runtime then commit the range in smaller pieces.
+            return false;
         }
 
         auto& committed_regions = entry->second.committed_regions;
