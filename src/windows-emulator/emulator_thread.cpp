@@ -1544,6 +1544,14 @@ namespace sogen
             return complete_if_timed_out(STATUS_TIMEOUT);
         }
 
+        if (this->apc_alertable && this->alerted && !this->has_pending_alertable_apc() &&
+            (this->await_msg_mask.has_value() || !this->await_objects.empty() || this->await_time.has_value()))
+        {
+            this->alerted = false;
+            this->mark_as_ready(STATUS_ALERTED);
+            return true;
+        }
+
         if (this->await_msg_mask.has_value() || !this->await_objects.empty())
         {
             bool all_signaled = this->await_objects.empty();
@@ -1688,6 +1696,14 @@ namespace sogen
             // when this one was suspended.
             if (completion->queue.empty())
             {
+                if (this->apc_alertable && this->alerted && !this->has_pending_alertable_apc())
+                {
+                    std::erase(completion->waiters, this->id);
+                    this->alerted = false;
+                    this->mark_as_ready(STATUS_ALERTED);
+                    return true;
+                }
+
                 if (timeout_expired(wait) && !this->has_pending_alertable_apc())
                 {
                     // NtRemoveIoCompletionEx stores its count of 0 under try as well.

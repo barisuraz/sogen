@@ -1105,57 +1105,76 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtResumeThread(const syscall_context& c, const handle thread_handle,
-                                       const emulator_object<ULONG> previous_suspend_count)
+        namespace
         {
-            if (auto* managed = c.proc.managed_threads.get(thread_handle))
+            NTSTATUS resume_thread_common(const syscall_context& c, const handle thread_handle,
+                                          const emulator_object<ULONG> previous_suspend_count, const bool set_alert)
             {
-                auto* manager = c.win_emu.processes();
-                if (!manager)
+                if (auto* managed = c.proc.managed_threads.get(thread_handle))
                 {
-                    return STATUS_UNSUCCESSFUL;
-                }
+                    auto* manager = c.win_emu.processes();
+                    if (!manager)
+                    {
+                        return STATUS_UNSUCCESSFUL;
+                    }
 
-                sync_remote_section_mappings(c.win_emu, managed->process);
+                    sync_remote_section_mappings(c.win_emu, managed->process);
 
-                if (managed->resume_observed)
-                {
-                    const auto result = manager->suspend_thread(managed->process, managed->thread_id, true);
-                    previous_suspend_count.write_if_valid(result ? result.previous_count : 0);
+                    if (managed->resume_observed)
+                    {
+                        const auto result = manager->suspend_thread(managed->process, managed->thread_id, true);
+                        previous_suspend_count.write_if_valid(result ? result.previous_count : 0);
+                        return STATUS_SUCCESS;
+                    }
+
+                    previous_suspend_count.write_if_valid(1);
+                    if (manager->resume_process(managed->process) != process_error::none)
+                    {
+                        return STATUS_UNSUCCESSFUL;
+                    }
+                    managed->resume_observed = true;
                     return STATUS_SUCCESS;
                 }
 
-                previous_suspend_count.write_if_valid(1);
-                if (manager->resume_process(managed->process) != process_error::none)
+                auto* thread = thread_handle == CURRENT_THREAD ? c.vcpu.active_thread : c.proc.threads.get(thread_handle);
+                if (!thread)
                 {
-                    return STATUS_UNSUCCESSFUL;
+                    return STATUS_INVALID_HANDLE;
                 }
-                managed->resume_observed = true;
-                return STATUS_SUCCESS;
-            }
 
-            auto* thread = thread_handle == CURRENT_THREAD ? c.vcpu.active_thread : c.proc.threads.get(thread_handle);
-            if (!thread)
-            {
-                return STATUS_INVALID_HANDLE;
-            }
+                const auto old_count = thread->suspended;
+                if (previous_suspend_count)
+                {
+                    previous_suspend_count.write(old_count);
+                }
 
-            const auto old_count = thread->suspended;
-            if (previous_suspend_count)
-            {
-                previous_suspend_count.write(old_count);
-            }
-
-            if (old_count > 0)
-            {
-                thread->suspended -= 1;
-                if (old_count == 1)
+                if (set_alert)
+                {
+                    thread->alerted = true;
+                }
+                if (old_count > 0)
+                {
+                    thread->suspended -= 1;
+                }
+                if (old_count == 1 || (set_alert && old_count == 0))
                 {
                     c.win_emu.wake_idle_vcpu();
                 }
-            }
 
-            return STATUS_SUCCESS;
+                return STATUS_SUCCESS;
+            }
+        }
+
+        NTSTATUS handle_NtResumeThread(const syscall_context& c, const handle thread_handle,
+                                       const emulator_object<ULONG> previous_suspend_count)
+        {
+            return resume_thread_common(c, thread_handle, previous_suspend_count, false);
+        }
+
+        NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, const handle thread_handle,
+                                            const emulator_object<ULONG> previous_suspend_count)
+        {
+            return resume_thread_common(c, thread_handle, previous_suspend_count, true);
         }
 
         NTSTATUS handle_NtCreateThreadStateChange(const syscall_context& c, const emulator_object<handle> state_change_handle,

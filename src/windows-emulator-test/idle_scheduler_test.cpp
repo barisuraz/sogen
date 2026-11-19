@@ -7,6 +7,8 @@
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtGetContextThread(const syscall_context& c, handle thread_handle, emulator_object<CONTEXT64> thread_context);
+    NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
+    NTSTATUS handle_NtDelayExecution(const syscall_context& c, BOOLEAN alertable, emulator_object<LARGE_INTEGER> delay_interval);
 }
 
 namespace sogen::test
@@ -269,5 +271,52 @@ namespace sogen::test
         });
         transfer.get();
 #endif
+    }
+
+    TEST_F(IdleSchedulerTest, AlertResumeThreadDecrementsSuspendCountAndSetsAlert)
+    {
+        this->create();
+        const auto other_handle =
+            this->emu->process.threads.store(emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, 8, true});
+        auto* other = this->emu->process.threads.get(other_handle);
+        ASSERT_NE(other, nullptr);
+        other->suspended = 2;
+
+        const auto storage = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        const emulator_object<ULONG> previous_count{this->emu->memory, storage};
+        const syscall_context call{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+
+        previous_count.write(999);
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtAlertResumeThread(call, make_handle(0xdead), previous_count));
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtAlertResumeThread(call, other_handle, previous_count));
+        EXPECT_EQ(2u, previous_count.read());
+        EXPECT_EQ(1u, other->suspended);
+        EXPECT_TRUE(other->alerted);
+
+        other->alerted = false;
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtAlertResumeThread(call, other_handle, previous_count));
+        EXPECT_EQ(1u, previous_count.read());
+        EXPECT_EQ(0u, other->suspended);
+        EXPECT_TRUE(other->alerted);
+    }
+
+    TEST_F(IdleSchedulerTest, AlertResumeThreadWakesAlertableDelayWaitWithStatusAlerted)
+    {
+        this->create();
+        const auto storage = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        const emulator_object<LARGE_INTEGER> delay{this->emu->memory, storage};
+        delay.write({.QuadPart = -50000000LL});
+        const emulator_object<ULONG> previous_count{this->emu->memory, storage + 0x10};
+        const syscall_context call{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtDelayExecution(call, TRUE, delay));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtAlertResumeThread(call, CURRENT_THREAD, previous_count));
+        EXPECT_EQ(0u, previous_count.read());
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_FALSE(this->thread->alerted);
+        EXPECT_EQ(static_cast<uint64_t>(STATUS_ALERTED), this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
     }
 }

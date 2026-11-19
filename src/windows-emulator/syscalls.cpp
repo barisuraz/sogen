@@ -8,6 +8,7 @@
 #include <numeric>
 #include <cwctype>
 #include <algorithm>
+#include <utility>
 #include <utils/time.hpp>
 #include <utils/finally.hpp>
 
@@ -468,6 +469,7 @@ namespace sogen
                                             uint32_t state_change_type, uint64_t extended_information, uint64_t extended_information_length,
                                             uint64_t reserved);
         NTSTATUS handle_NtResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
+        NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
         NTSTATUS handle_NtContinue(const syscall_context& c, uint64_t thread_context, BOOLEAN raise_alert);
         NTSTATUS handle_NtContinueEx(const syscall_context& c, uint64_t thread_context, uint64_t continue_argument);
         NTSTATUS handle_NtGetNextThread(const syscall_context& c, handle process_handle, handle thread_handle,
@@ -1277,8 +1279,9 @@ namespace sogen
 
         NTSTATUS handle_NtTestAlert(const syscall_context& c)
         {
+            const bool was_alerted = std::exchange(c.thread().alerted, false);
             c.win_emu.yield_thread(c.vcpu, true);
-            return STATUS_SUCCESS;
+            return was_alerted ? STATUS_ALERTED : STATUS_SUCCESS;
         }
 
         BOOL handle_NtUserSystemParametersInfo(const syscall_context& c, uint32_t action, uint32_t param, emulator_pointer value,
@@ -1967,6 +1970,7 @@ namespace sogen
         add_handler(NtCreateThreadStateChange);
         add_handler(NtChangeThreadState);
         add_handler(NtResumeThread);
+        add_handler(NtAlertResumeThread);
         add_handler(NtClearEvent);
         add_handler(NtResetEvent);
         add_handler(NtTraceControl);
