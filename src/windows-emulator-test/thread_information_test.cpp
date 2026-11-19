@@ -8,6 +8,9 @@ namespace sogen::syscalls
     NTSTATUS handle_NtQueryInformationThread(const syscall_context& c, handle thread_handle, uint32_t info_class,
                                              uint64_t thread_information, uint32_t thread_information_length,
                                              emulator_object<uint32_t> return_length);
+    NTSTATUS handle_NtQueryInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class,
+                                              uint64_t process_information, uint32_t process_information_length,
+                                              emulator_object<uint32_t> return_length);
 }
 
 namespace sogen::test
@@ -117,6 +120,52 @@ namespace sogen::test
         const auto misaligned = this->storage + 1;
         EXPECT_EQ(STATUS_SUCCESS, this->set(ThreadHideFromDebugger, misaligned, 0));
         EXPECT_EQ(STATUS_DATATYPE_MISALIGNMENT, this->set(ThreadHideFromDebugger, misaligned, 1));
+    }
+
+    TEST_F(ThreadInformationTest, HideFromDebuggerRejectsNonZeroLengthAndSetsFlagOnZero)
+    {
+        for (const uint32_t length : {1u, 4u, 8u})
+        {
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, this->set(ThreadHideFromDebugger, this->storage, length)) << length;
+        }
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set(ThreadHideFromDebugger, 0, 0));
+
+        uint32_t return_length{};
+        const emulator_object<BOOLEAN> hidden{this->emu->memory, this->storage};
+        hidden.write(FALSE);
+        EXPECT_EQ(STATUS_SUCCESS, this->query(ThreadHideFromDebugger, this->storage, sizeof(BOOLEAN), return_length));
+        EXPECT_EQ(sizeof(BOOLEAN), return_length);
+        EXPECT_EQ(TRUE, hidden.read());
+    }
+
+    TEST_F(ThreadInformationTest, ProcessDebugObjectHandleZeroesOutputAndValidatesLength)
+    {
+        const auto query_debug_object = [&](const uint64_t buf, const uint32_t length, const uint64_t ret_ptr) {
+            return syscalls::handle_NtQueryInformationProcess(this->context(), CURRENT_PROCESS, ProcessDebugObjectHandle, buf, length,
+                                                              {this->emu->memory, ret_ptr});
+        };
+
+        for (const uint32_t bad_len : {0u, 1u, 4u, 16u})
+        {
+            const emulator_object<handle> slot{this->emu->memory, this->storage};
+            slot.write(make_handle(0xDEADBEEF));
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, query_debug_object(this->storage, bad_len, 0)) << bad_len;
+            EXPECT_EQ(make_handle(0xDEADBEEF), slot.read()) << bad_len;
+        }
+
+        const emulator_object<handle> slot_no_ret{this->emu->memory, this->storage};
+        slot_no_ret.write(make_handle(0xDEADBEEF));
+        EXPECT_EQ(STATUS_PORT_NOT_SET, query_debug_object(this->storage, sizeof(handle), 0));
+        EXPECT_EQ(NULL_HANDLE, slot_no_ret.read());
+
+        const emulator_object<handle> slot_with_ret{this->emu->memory, this->storage};
+        const emulator_object<uint32_t> ret_len{this->emu->memory, this->storage + 0x800};
+        slot_with_ret.write(make_handle(0xDEADBEEF));
+        ret_len.write(untouched);
+        EXPECT_EQ(STATUS_PORT_NOT_SET, query_debug_object(this->storage, sizeof(handle), ret_len.value()));
+        EXPECT_EQ(NULL_HANDLE, slot_with_ret.read());
+        EXPECT_EQ(sizeof(handle), ret_len.read());
     }
 
     TEST_F(ThreadInformationTest, ImpersonationTokenRequiresTheLengthOfAHandle)

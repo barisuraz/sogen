@@ -893,29 +893,37 @@ namespace sogen
                 });
 
             case ProcessDebugObjectHandle: {
-                const auto& proc_name = c.win_emu.mod_manager.executable->name;
+                const std::string proc_name = c.win_emu.mod_manager.executable ? c.win_emu.mod_manager.executable->name : std::string{};
                 c.win_emu.callbacks.on_suspicious_activity(std::string("Anti-debug check with ProcessDebugObjectHandle [") + proc_name +
                                                            "]");
 
-                if ((process_information & 3) != 0)
+                if (process_information_length != 0 && (process_information & 3) != 0)
                 {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
 
-                if (return_length.value() == 0)
+                if (process_information_length != sizeof(handle))
                 {
-                    return STATUS_PORT_NOT_SET;
+                    return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                if (!return_length_info.is_reserved)
+                if (return_length.value() != 0 && !return_length_info.is_reserved)
                 {
                     return STATUS_ACCESS_VIOLATION;
                 }
 
-                return handle_query<handle>(c.emu, process_information, process_information_length, return_length, [](handle& h) {
-                    h = NULL_HANDLE;
-                    return STATUS_PORT_NOT_SET;
-                });
+                const handle debug_object = NULL_HANDLE;
+                if (process_information == 0 || !c.win_emu.memory.try_write_memory(process_information, &debug_object, sizeof(debug_object)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                if (return_length.value() != 0 && !return_length.try_write(static_cast<ULONG>(sizeof(handle))))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                return STATUS_PORT_NOT_SET;
             }
 
             case ProcessDebugFlags:
