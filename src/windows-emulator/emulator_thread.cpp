@@ -1544,13 +1544,18 @@ namespace sogen
             return complete_if_timed_out(STATUS_TIMEOUT);
         }
 
-        if (this->apc_alertable && this->alerted && !this->has_pending_alertable_apc() &&
-            (this->await_msg_mask.has_value() || !this->await_objects.empty() || this->await_time.has_value()))
-        {
+        // KeWaitFor*Object(s): a satisfied wait wins; otherwise an alertable wait returns STATUS_ALERTED (clearing the
+        // alert) before a pending user APC is delivered and before the timeout is checked.
+        const auto complete_if_alerted = [&] {
+            if (!this->apc_alertable || !this->alerted)
+            {
+                return false;
+            }
+
             this->alerted = false;
             this->mark_as_ready(STATUS_ALERTED);
             return true;
-        }
+        };
 
         if (this->await_msg_mask.has_value() || !this->await_objects.empty())
         {
@@ -1620,6 +1625,11 @@ namespace sogen
                 return true;
             }
 
+            if (complete_if_alerted())
+            {
+                return true;
+            }
+
             return complete_if_timed_out(STATUS_TIMEOUT);
         }
 
@@ -1636,6 +1646,11 @@ namespace sogen
 
         if (this->await_time.has_value())
         {
+            if (complete_if_alerted())
+            {
+                return true;
+            }
+
             return complete_if_timed_out(STATUS_SUCCESS);
         }
 
@@ -1696,7 +1711,7 @@ namespace sogen
             // when this one was suspended.
             if (completion->queue.empty())
             {
-                if (this->apc_alertable && this->alerted && !this->has_pending_alertable_apc())
+                if (this->apc_alertable && this->alerted)
                 {
                     std::erase(completion->waiters, this->id);
                     this->alerted = false;

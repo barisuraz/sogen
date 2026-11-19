@@ -6,6 +6,25 @@
 #include <future>
 #include <string>
 
+namespace
+{
+    void set_test_env(const char* name, const char* value)
+    {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value)
+        {
+            setenv(name, value, 1);
+        }
+        else
+        {
+            unsetenv(name);
+        }
+#endif
+    }
+}
+
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtGetContextThread(const syscall_context& c, handle thread_handle, emulator_object<CONTEXT64> thread_context);
@@ -331,19 +350,45 @@ namespace sogen::test
         EXPECT_EQ(static_cast<uint64_t>(STATUS_ALERTED), this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
     }
 
+    TEST_F(IdleSchedulerTest, SignaledObjectWinsOverAlertAndAlertWinsOverTimeout)
+    {
+        this->create();
+        sogen::event signaled_event{};
+        signaled_event.signaled = true;
+        signaled_event.type = NotificationEvent;
+        const auto ev = this->emu->process.events.store(std::move(signaled_event));
+
+        this->thread->await_objects = {ev};
+        this->thread->await_any = true;
+        this->thread->apc_alertable = true;
+        this->thread->alerted = true;
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(static_cast<uint64_t>(STATUS_WAIT_0), this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
+        EXPECT_TRUE(this->thread->alerted);
+
+        this->emu->process.events.get(ev)->signaled = false;
+        this->thread->await_objects = {ev};
+        this->thread->await_any = true;
+        this->thread->apc_alertable = true;
+        this->thread->await_time = this->emu->clock().steady_now();
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(static_cast<uint64_t>(STATUS_ALERTED), this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
+        EXPECT_FALSE(this->thread->alerted);
+    }
+
     TEST_F(IdleSchedulerTest, IoCompletionTimeoutIsIncludedInIdleTimeSkip)
     {
         const char* prev_env = std::getenv("SOGEN_TIME_SKIP");
         const std::optional<std::string> saved = prev_env ? std::optional<std::string>{prev_env} : std::nullopt;
-        setenv("SOGEN_TIME_SKIP", "1", 1);
+        set_test_env("SOGEN_TIME_SKIP", "1");
         const auto restore_env = utils::finally([&] {
             if (saved)
             {
-                setenv("SOGEN_TIME_SKIP", saved->c_str(), 1);
+                set_test_env("SOGEN_TIME_SKIP", saved->c_str());
             }
             else
             {
-                unsetenv("SOGEN_TIME_SKIP");
+                set_test_env("SOGEN_TIME_SKIP", nullptr);
             }
         });
 

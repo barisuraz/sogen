@@ -1112,6 +1112,8 @@ namespace sogen
             {
                 if (auto* managed = c.proc.managed_threads.get(thread_handle))
                 {
+                    // A thread of a child process: the alert is not forwarded. APCs queued to it before the resume still
+                    // run, because the child's LdrInitializeThunk calls NtTestAlert, which delivers them without one.
                     auto* manager = c.win_emu.processes();
                     if (!manager)
                     {

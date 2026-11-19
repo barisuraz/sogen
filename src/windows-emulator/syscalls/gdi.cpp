@@ -3438,7 +3438,7 @@ namespace sogen
             }
 
             void write_default_dib_palette(const syscall_context& c, const emulator_pointer info, const uint32_t bi_size,
-                                           const uint16_t bit_count, const uint32_t max_info)
+                                           const uint16_t bit_count, const uint32_t usage, const uint32_t max_info)
             {
                 if (bit_count > 8)
                 {
@@ -3446,13 +3446,25 @@ namespace sogen
                 }
 
                 const uint32_t entries = 1u << bit_count;
-                const size_t palette_bytes = static_cast<size_t>(entries) * 4u;
-                if (max_info != 0 && static_cast<uint64_t>(bi_size) + palette_bytes > max_info)
+                const bool pal_indices = usage == 1; // DIB_PAL_COLORS: WORD indices into the DC's palette
+                const size_t palette_bytes = static_cast<size_t>(entries) * (pal_indices ? 2u : 4u);
+                if (max_info == 0 || static_cast<uint64_t>(bi_size) + palette_bytes > max_info)
                 {
                     return;
                 }
 
                 std::vector<uint8_t> table(palette_bytes, 0);
+                if (pal_indices)
+                {
+                    for (uint32_t i = 0; i < entries; ++i)
+                    {
+                        table[i * 2 + 0] = static_cast<uint8_t>(i);
+                        table[i * 2 + 1] = static_cast<uint8_t>(i >> 8);
+                    }
+                    c.emu.write_memory(info + bi_size, table.data(), table.size());
+                    return;
+                }
+
                 for (uint32_t i = 0; i < entries; ++i)
                 {
                     const uint8_t shade = static_cast<uint8_t>((i * 255u) / (entries - 1u));
@@ -3519,7 +3531,7 @@ namespace sogen
 
         int handle_NtGdiGetDIBitsInternal(const syscall_context& c, const hdc /*dc*/, const handle bitmap, const uint32_t start_scan,
                                           const uint32_t scan_lines, const emulator_pointer bits, const emulator_pointer info,
-                                          const uint32_t /*usage*/, const uint32_t max_bits, const uint32_t max_info)
+                                          const uint32_t usage, const uint32_t max_bits, const uint32_t max_info)
         {
             if (info == 0)
             {
@@ -3577,7 +3589,7 @@ namespace sogen
 
             if (bit_count <= 8 && (bits != 0 || requested_bpp != 0))
             {
-                write_default_dib_palette(c, info, bi_size, bit_count, max_info);
+                write_default_dib_palette(c, info, bi_size, bit_count, usage, max_info);
             }
 
             // Query mode: report geometry only.
