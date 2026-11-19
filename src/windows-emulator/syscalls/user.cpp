@@ -5107,7 +5107,7 @@ namespace sogen
                     return 0;
                 }
 
-                if (type == FNID_SENDMESSAGECALLBACK)
+                if (type == FNID_SENDMESSAGECALLBACK || type == FNID_SENDNOTIFYMESSAGE)
                 {
                     if (msg == WM_SETTEXT)
                     {
@@ -5170,6 +5170,16 @@ namespace sogen
 
                 sender.await_sent_message_reply = request_id;
                 sender.await_sent_message_target_tid = target->id;
+                sender.await_sent_message_result_info = result_info;
+                if (type == FNID_SENDMESSAGEWTOOPTION && result_info != 0)
+                {
+                    uint32_t timeout_ms{};
+                    if (c.win_emu.memory.try_read_memory(result_info + 0x04, &timeout_ms, sizeof(timeout_ms)))
+                    {
+                        sender.await_time = c.win_emu.clock().steady_now() + std::chrono::milliseconds(timeout_ms);
+                        sender.await_time_absolute = false;
+                    }
+                }
                 c.win_emu.wake_idle_vcpu();
                 c.win_emu.yield_thread(c.vcpu, false);
                 return {};
@@ -9767,10 +9777,10 @@ namespace sogen
 
                 const auto fallback =
                     win ? handle_default_window_proc_message(c, *win, req.message, req.w_param, req.caller_l_param, req.ansi) : 0;
-                (void)write_send_message_result_info(c, req.result_info, req.type, fallback, win != nullptr);
                 if (auto* sender = c.proc.find_thread_by_id(req.sender_thread_id);
                     sender && sender->await_sent_message_reply == req.request_id)
                 {
+                    (void)write_send_message_result_info(c, req.result_info, req.type, fallback, win != nullptr);
                     sender->finish_sent_message_wait(fallback);
                     c.win_emu.wake_idle_vcpu();
                 }
@@ -9782,6 +9792,7 @@ namespace sogen
             const auto w_param = req.w_param;
             const auto dispatch_l_param = req.dispatch_l_param;
             t.running_sent_messages.push_back(std::move(req));
+            t.publish_client_thread_info();
             dispatch_window_message(c, completion_id, nullptr, *win, message, w_param, dispatch_l_param);
             return true;
         }
@@ -9799,13 +9810,23 @@ namespace sogen
 
         auto req = std::move(t.running_sent_messages.back());
         t.running_sent_messages.pop_back();
+        t.publish_client_thread_info();
+
+        auto* sender = c.proc.find_thread_by_id(req.sender_thread_id);
+        const bool sender_waits = sender && sender->await_sent_message_reply == req.request_id;
+        if (!sender_waits && req.scratch_text != 0)
+        {
+            // the sender timed out or ended: nothing is copied back into its buffers
+            c.win_emu.memory.release_memory(req.scratch_text, 0);
+            req.scratch_text = 0;
+        }
 
         const auto result = syscalls::finalize_sent_or_local_message_payload(
             c, req.window, req.message, req.w_param, req.caller_l_param, req.ansi, req.scratch_text, c.get_callback_result<uint64_t>());
-        (void)write_send_message_result_info(c, req.result_info, req.type, result, true);
 
-        if (auto* sender = c.proc.find_thread_by_id(req.sender_thread_id); sender && sender->await_sent_message_reply == req.request_id)
+        if (sender_waits)
         {
+            (void)write_send_message_result_info(c, req.result_info, req.type, result, true);
             sender->finish_sent_message_wait(result);
             c.win_emu.wake_idle_vcpu();
         }

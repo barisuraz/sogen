@@ -576,6 +576,7 @@ namespace sogen
         std::vector<pending_sent_message> running_sent_messages{};
         std::optional<uint64_t> await_sent_message_reply{};
         uint32_t await_sent_message_target_tid{};
+        uint64_t await_sent_message_result_info{};
         std::optional<uint64_t> pending_sent_message_result{};
         uint32_t last_message_read_tick_ms{};
         uint32_t synthesized_wake_bits{};
@@ -586,6 +587,7 @@ namespace sogen
         }
 
         void finish_sent_message_wait(uint64_t result);
+        void time_out_sent_message(windows_emulator& win_emu, emulator_thread& target);
         void mark_as_ready(NTSTATUS status);
         void remember_message_wait(cpu_interface& emu, const windows_arch_abi& abi);
         void restart_message_wait(cpu_interface& emu, const windows_arch_abi& abi);
@@ -762,6 +764,7 @@ namespace sogen
             buffer.write_vector(this->running_sent_messages);
             buffer.write_optional(this->await_sent_message_reply);
             buffer.write(this->await_sent_message_target_tid);
+            buffer.write(this->await_sent_message_result_info);
             buffer.write_optional(this->pending_sent_message_result);
             buffer.write(this->last_message_read_tick_ms);
             buffer.write(this->synthesized_wake_bits);
@@ -858,6 +861,7 @@ namespace sogen
             buffer.read_vector(this->running_sent_messages);
             buffer.read_optional(this->await_sent_message_reply);
             buffer.read(this->await_sent_message_target_tid);
+            buffer.read(this->await_sent_message_result_info);
             buffer.read_optional(this->pending_sent_message_result);
             buffer.read(this->last_message_read_tick_ms);
             buffer.read(this->synthesized_wake_bits);

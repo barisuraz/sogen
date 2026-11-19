@@ -924,6 +924,45 @@ namespace sogen
         abi.return_value(emu, return_register);
     }
 
+    void emulator_thread::time_out_sent_message(windows_emulator& win_emu, emulator_thread& target)
+    {
+        // SendMessageTimeout: the reply did not come in time. A request still queued is withdrawn; one already
+        // running finishes without writing back (the sender no longer waits for its id). lRet = 0, ERROR_TIMEOUT.
+        const auto id = *this->await_sent_message_reply;
+        for (auto it = target.incoming_sent_messages.begin(); it != target.incoming_sent_messages.end(); ++it)
+        {
+            if (it->sender_thread_id == this->id && it->request_id == id)
+            {
+                if (it->scratch_text != 0)
+                {
+                    win_emu.memory.release_memory(it->scratch_text, 0);
+                }
+                target.incoming_sent_messages.erase(it);
+                target.refresh_synthesized_wake_bits(win_emu);
+                target.publish_client_thread_info();
+                break;
+            }
+        }
+
+        if (this->await_sent_message_result_info != 0)
+        {
+            const uint64_t l_ret = 0;
+            (void)win_emu.memory.try_write_memory(this->await_sent_message_result_info + 0x08, &l_ret, sizeof(l_ret));
+        }
+
+        constexpr ULONG error_timeout = 1460;
+        if (this->teb64)
+        {
+            this->teb64->access([&](TEB64& teb) { teb.LastErrorValue = error_timeout; });
+        }
+        if (this->teb32)
+        {
+            this->teb32->access([&](TEB32& teb) { teb.LastErrorValue = error_timeout; });
+        }
+
+        this->finish_sent_message_wait(0);
+    }
+
     void emulator_thread::finish_sent_message_wait(const uint64_t result)
     {
         this->mark_as_ready(STATUS_SUCCESS);
@@ -938,6 +977,7 @@ namespace sogen
         this->pending_sent_message_result.reset();
         this->await_sent_message_reply.reset();
         this->await_sent_message_target_tid = 0;
+        this->await_sent_message_result_info = 0;
         this->message_wait_return_register.reset();
         this->await_time = {};
         this->await_objects = {};
@@ -1323,7 +1363,8 @@ namespace sogen
         }
 
         this->client_thread_info->access([&](USER_CLIENTTHREADINFO& info) {
-            info.flags = this->incoming_sent_messages.empty() ? 0u : 1u;
+            constexpr uint32_t cti_insendmessage = 0x2;
+            info.flags = (info.flags & ~cti_insendmessage) | (this->running_sent_messages.empty() ? 0u : cti_insendmessage);
             info.change_bits = this->queue_status_changed_bits;
             info.wake_bits = this->message_queue_status_bits | this->synthesized_wake_bits;
             info.time_last_read = this->last_message_read_tick_ms;
@@ -1451,10 +1492,16 @@ namespace sogen
 
         if (this->await_sent_message_reply.has_value())
         {
-            const auto* target = process.find_thread_by_id(this->await_sent_message_target_tid);
+            auto* target = process.find_thread_by_id(this->await_sent_message_target_tid);
             if (!target || target->is_terminated())
             {
                 this->finish_sent_message_wait(0);
+                return true;
+            }
+
+            if (this->is_await_time_over(win_emu.clock()))
+            {
+                this->time_out_sent_message(win_emu, *target);
                 return true;
             }
 
