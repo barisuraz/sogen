@@ -766,6 +766,7 @@ namespace sogen
             {
                 if (auto* thread = c.proc.find_thread_by_id(win.thread_id))
                 {
+                    thread->refresh_synthesized_wake_bits(c.win_emu);
                     thread->mark_queue_status_changed(QS_PAINT);
                 }
             }
@@ -793,9 +794,10 @@ namespace sogen
         void set_internal_paint_pending(const syscall_context& c, window& win, const bool pending)
         {
             win.internal_paint_pending = pending;
-            if (pending && c.proc.is_window_effectively_visible(win.handle))
+            if (auto* thread = c.proc.find_thread_by_id(win.thread_id))
             {
-                if (auto* thread = c.proc.find_thread_by_id(win.thread_id))
+                thread->refresh_synthesized_wake_bits(c.win_emu);
+                if (pending && c.proc.is_window_effectively_visible(win.handle))
                 {
                     thread->mark_queue_status_changed(QS_PAINT);
                 }
@@ -857,7 +859,7 @@ namespace sogen
             return text;
         }
 
-        void validate_window(window& win);
+        void validate_window(const syscall_context& c, window& win);
 
         bool write_message_call_result(const syscall_context& c, const uint64_t result_info, const uint64_t result)
         {
@@ -976,7 +978,7 @@ namespace sogen
                 return TRUE;
 
             case WM_PAINT:
-                validate_window(win);
+                validate_window(c, win);
                 return FALSE;
 
             default:
@@ -1090,11 +1092,15 @@ namespace sogen
             }
         }
 
-        void validate_window(window& win)
+        void validate_window(const syscall_context& c, window& win)
         {
             win.update_pending = false;
             win.erase_pending = false;
             win.update_rect = {};
+            if (auto* owner = c.proc.find_thread_by_id(win.thread_id))
+            {
+                owner->refresh_synthesized_wake_bits(c.win_emu);
+            }
         }
 
         // A window's update region is tracked as one bounding rectangle, so a child is only validated when the area covers
@@ -1124,7 +1130,7 @@ namespace sogen
                 if (child.update_pending && pending.left >= child_area->left && pending.top >= child_area->top &&
                     pending.right <= child_area->right && pending.bottom <= child_area->bottom)
                 {
-                    validate_window(child);
+                    validate_window(c, child);
                 }
                 validate_children(c, child, *child_area, scope);
             }
@@ -2854,8 +2860,8 @@ namespace sogen
                 paint_struct.write(ps);
             }
 
-            validate_window(*win);
             win->internal_paint_pending = false;
+            validate_window(c, *win);
             return dc;
         }
 
@@ -5159,7 +5165,8 @@ namespace sogen
                     .type = type,
                     .ansi = ansi,
                 });
-                target->publish_client_thread_info();
+                target->refresh_synthesized_wake_bits(c.win_emu);
+                target->mark_queue_status_changed(QS_SENDMESSAGE);
 
                 sender.await_sent_message_reply = request_id;
                 sender.await_sent_message_target_tid = target->id;
@@ -5487,11 +5494,14 @@ namespace sogen
 
             auto& t = c.thread();
 
+            const uint32_t cleared_bits = (hwnd == 0 && msg_filter_min == 0 && msg_filter_max == 0) ? ~0u : 0u;
+
             if (auto pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, true))
             {
                 message.write(*pending_msg);
                 t.record_current_message(*pending_msg);
                 set_thread_window_context(c, pending_msg->window);
+                t.note_message_poll(c.win_emu, cleared_bits, true);
                 if (dispatch_get_message_hook(c, callback_id::NtUserGetMessage, *pending_msg, PM_REMOVE))
                 {
                     return {};
@@ -5539,6 +5549,7 @@ namespace sogen
             auto& t = c.thread();
 
             const bool should_remove = (remove_message & PM_REMOVE) != 0;
+            const uint32_t cleared_bits = (hwnd == 0 && msg_filter_min == 0 && msg_filter_max == 0) ? ~0u : 0u;
             std::optional<msg> pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, should_remove);
 
             if (pending_msg)
@@ -5546,6 +5557,7 @@ namespace sogen
                 message.write(*pending_msg);
                 t.record_current_message(*pending_msg);
                 set_thread_window_context(c, pending_msg->window);
+                t.note_message_poll(c.win_emu, cleared_bits, true);
                 if (dispatch_get_message_hook(c, callback_id::NtUserPeekMessage, *pending_msg, should_remove ? PM_REMOVE : PM_NOREMOVE))
                 {
                     return {};
@@ -5553,6 +5565,7 @@ namespace sogen
                 return TRUE;
             }
 
+            t.note_message_poll(c.win_emu, cleared_bits, false);
             return FALSE;
         }
 
@@ -5631,7 +5644,7 @@ namespace sogen
                 return FALSE;
             }
 
-            validate_window(*win);
+            validate_window(c, *win);
             return TRUE;
         }
 
@@ -7008,7 +7021,7 @@ namespace sogen
 
             if ((flags & RDW_VALIDATE) != 0)
             {
-                validate_window(*win);
+                validate_window(c, *win);
                 validate_children(c, *win, rect.value_or(get_client_rect(*win)), scope);
             }
 
@@ -9740,6 +9753,7 @@ namespace sogen
         {
             auto req = std::move(t.incoming_sent_messages.front());
             t.incoming_sent_messages.erase(t.incoming_sent_messages.begin());
+            t.refresh_synthesized_wake_bits(c.win_emu);
             t.publish_client_thread_info();
 
             auto* win = c.proc.windows.get(req.window);

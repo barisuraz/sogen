@@ -1,6 +1,14 @@
 #include "emulation_test_utils.hpp"
 #include <syscall_utils.hpp>
 
+namespace sogen::syscalls
+{
+    BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
+                                  UINT msg_filter_max, UINT remove_message);
+    BOOL handle_NtUserInvalidateRect(const syscall_context& c, hwnd hwnd, emulator_object<RECT> rect, BOOL erase);
+    BOOL handle_NtUserValidateRect(const syscall_context& c, hwnd hwnd, emulator_object<RECT> rect);
+}
+
 namespace sogen::test
 {
     namespace
@@ -67,6 +75,73 @@ namespace sogen::test
         emu->handle_ui_event({.window = parent, .message = WM_CHAR, .wParam = 'a'});
         ASSERT_EQ(1u, thread->message_queue.size());
         EXPECT_EQ(parent, thread->message_queue.front().window);
+    }
+
+    TEST_F(KeyboardFocusTest, PeekMessageRefreshesClientThreadInfoAndResetsSpinCount)
+    {
+        auto* parent_win = emu->process.windows.get(parent);
+        ASSERT_NE(parent_win, nullptr);
+        parent_win->style |= WS_VISIBLE;
+
+        syscall_context ctx{
+            .win_emu = *emu,
+            .emu = emu->vcpu(0).cpu,
+            .vcpu = emu->vcpu(0),
+            .proc = emu->process,
+        };
+
+        // 32-bit change_bits preserves bits above 16 without truncation.
+        thread->mark_queue_status_changed(0x00010000u);
+        ASSERT_TRUE(thread->client_thread_info.has_value());
+        EXPECT_EQ(0x00010000u, thread->client_thread_info->read().change_bits);
+
+        // InvalidateRect adds QS_PAINT to both change_bits and synthesized wake_bits.
+        ASSERT_TRUE(syscalls::handle_NtUserInvalidateRect(ctx, parent, emulator_object<RECT>{emu->memory, 0}, FALSE));
+        auto cti = thread->client_thread_info->read();
+        EXPECT_EQ(0x00010000u | QS_PAINT, cti.change_bits);
+        EXPECT_NE(0u, cti.wake_bits & QS_PAINT);
+
+        // Simulate user32 incrementing cSpins (Win32ClientInfo[1]) before entering NtUserPeekMessage.
+        thread->teb64->access([](TEB64& teb) { teb.Win32ClientInfo.arr[1] = 42; });
+
+        const auto msg_addr = emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        const emulator_object<msg> msg_obj{emu->memory, msg_addr};
+
+        // Unfiltered PeekMessage returns synthesized WM_PAINT, clears ALL change_bits (incl. QS_ALLPOSTMESSAGE 0x100 & high bits),
+        // resets cSpins, and keeps QS_PAINT in wake_bits while unvalidated.
+        thread->mark_queue_status_changed(0x0100u);
+        EXPECT_TRUE(syscalls::handle_NtUserPeekMessage(ctx, msg_obj, 0, 0, 0, PM_REMOVE));
+        EXPECT_EQ(WM_PAINT, msg_obj.read().message);
+        EXPECT_EQ(0u, thread->teb64->read().Win32ClientInfo.arr[1]);
+        cti = thread->client_thread_info->read();
+        EXPECT_EQ(0u, cti.change_bits);
+        EXPECT_NE(0u, cti.wake_bits & QS_PAINT);
+
+        // ValidateRect clears update_pending and drops QS_PAINT from wake_bits.
+        ASSERT_TRUE(syscalls::handle_NtUserValidateRect(ctx, parent, emulator_object<RECT>{emu->memory, 0}));
+        cti = thread->client_thread_info->read();
+        EXPECT_EQ(0u, cti.wake_bits & QS_PAINT);
+
+        // Advance clock by 2500ms (with KUSD initialized) and invoke empty-queue PeekMessage miss with cSpins == 0x64:
+        // verifies time_last_read updates, cSpins resets to 0, and CI_SPINNING (0x400 << 32) is set in Win32ClientInfo[3].
+        emu->process.kusd.access([](KUSER_SHARED_DATA64& kusd) { kusd.TickCountMultiplier = 0x0fa00000; });
+        emu->scheduling_clock().skip(std::chrono::milliseconds(100));
+        EXPECT_FALSE(syscalls::handle_NtUserPeekMessage(ctx, msg_obj, 0, 0, 0, PM_REMOVE));
+        const uint32_t tick_before = thread->client_thread_info->read().time_last_read;
+
+        emu->scheduling_clock().skip(std::chrono::milliseconds(2500));
+        thread->teb64->access([](TEB64& teb) { teb.Win32ClientInfo.arr[1] = 0x64; });
+        EXPECT_FALSE(syscalls::handle_NtUserPeekMessage(ctx, msg_obj, 0, 0, 0, PM_REMOVE));
+        constexpr uint64_t k_ci_spinning_flag = 0x400ULL << 32;
+        EXPECT_EQ(0u, thread->teb64->read().Win32ClientInfo.arr[1]);
+        EXPECT_NE(0ULL, thread->teb64->read().Win32ClientInfo.arr[3] & k_ci_spinning_flag);
+        cti = thread->client_thread_info->read();
+        EXPECT_GE(static_cast<uint32_t>(cti.time_last_read - tick_before), 2400u);
+
+        // Subsequent PeekMessage hit clears CI_SPINNING.
+        emu->handle_ui_event({.window = parent, .message = WM_CHAR, .wParam = 'a'});
+        EXPECT_TRUE(syscalls::handle_NtUserPeekMessage(ctx, msg_obj, 0, 0, 0, PM_REMOVE));
+        EXPECT_EQ(0ULL, thread->teb64->read().Win32ClientInfo.arr[3] & k_ci_spinning_flag);
     }
 
 }

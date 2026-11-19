@@ -454,16 +454,21 @@ namespace sogen
     struct USER_CLIENTTHREADINFO
     {
         uint32_t flags;
-        uint16_t change_bits;
-        uint16_t wake_bits;
-        uint8_t unknown8[0x18];
+        uint32_t change_bits;
+        uint32_t wake_bits;
+        uint8_t unknownC[0x8];
+        uint32_t time_last_read;
+        uint8_t unknown18[0x8];
         uint64_t focus_window;
         uint64_t active_window;
     };
 
     static_assert(offsetof(USER_CLIENTTHREADINFO, change_bits) == 0x4);
+    static_assert(offsetof(USER_CLIENTTHREADINFO, wake_bits) == 0x8);
+    static_assert(offsetof(USER_CLIENTTHREADINFO, time_last_read) == 0x14);
     static_assert(offsetof(USER_CLIENTTHREADINFO, focus_window) == 0x20);
     static_assert(offsetof(USER_CLIENTTHREADINFO, active_window) == 0x28);
+    static_assert(sizeof(USER_CLIENTTHREADINFO) == 0x30);
 
     // NOLINTEND(modernize-use-using,cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-use-enum-class)
 } // namespace sogen

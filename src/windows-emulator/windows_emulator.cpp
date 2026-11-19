@@ -3149,6 +3149,7 @@ namespace sogen
         win->update_rect = RECT{.left = 0, .top = 0, .right = win->client_width(), .bottom = win->client_height()};
         win->update_pending = true;
         win->erase_pending = true;
+        thread->refresh_synthesized_wake_bits(*this);
         thread->mark_queue_status_changed(QS_PAINT);
 
         msg m{};

@@ -577,6 +577,8 @@ namespace sogen
         std::optional<uint64_t> await_sent_message_reply{};
         uint32_t await_sent_message_target_tid{};
         std::optional<uint64_t> pending_sent_message_result{};
+        uint32_t last_message_read_tick_ms{};
+        uint32_t synthesized_wake_bits{};
 
         bool has_incoming_sent_message() const
         {
@@ -641,6 +643,8 @@ namespace sogen
         void mark_queue_status_changed(uint32_t bits);
         void clear_queue_status_changed(uint32_t bits);
         void publish_client_thread_info() const;
+        void refresh_synthesized_wake_bits(windows_emulator& win_emu);
+        void note_message_poll(windows_emulator& win_emu, uint32_t cleared_change_bits, bool found_message = true);
 
         bool is_terminated() const;
 
@@ -759,6 +763,8 @@ namespace sogen
             buffer.write_optional(this->await_sent_message_reply);
             buffer.write(this->await_sent_message_target_tid);
             buffer.write_optional(this->pending_sent_message_result);
+            buffer.write(this->last_message_read_tick_ms);
+            buffer.write(this->synthesized_wake_bits);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -853,6 +859,8 @@ namespace sogen
             buffer.read_optional(this->await_sent_message_reply);
             buffer.read(this->await_sent_message_target_tid);
             buffer.read_optional(this->pending_sent_message_result);
+            buffer.read(this->last_message_read_tick_ms);
+            buffer.read(this->synthesized_wake_bits);
         }
 
         void leak_memory()

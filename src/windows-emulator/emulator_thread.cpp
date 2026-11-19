@@ -1324,11 +1324,75 @@ namespace sogen
 
         this->client_thread_info->access([&](USER_CLIENTTHREADINFO& info) {
             info.flags = this->incoming_sent_messages.empty() ? 0u : 1u;
-            info.change_bits = static_cast<uint16_t>(this->queue_status_changed_bits);
-            info.wake_bits = static_cast<uint16_t>(this->message_queue_status_bits);
+            info.change_bits = this->queue_status_changed_bits;
+            info.wake_bits = this->message_queue_status_bits | this->synthesized_wake_bits;
+            info.time_last_read = this->last_message_read_tick_ms;
             info.focus_window = this->focus_window;
             info.active_window = this->active_window;
         });
+    }
+
+    void emulator_thread::refresh_synthesized_wake_bits(windows_emulator& win_emu)
+    {
+        uint32_t bits = 0;
+        const auto has_pending_paint = std::ranges::any_of(win_emu.process.windows, [this, &win_emu](const auto& entry) {
+            const auto& win = entry.second;
+            return win.thread_id == this->id && (win.update_pending || win.internal_paint_pending) &&
+                   win_emu.process.is_window_effectively_visible(win.handle);
+        });
+        if (has_pending_paint)
+        {
+            bits |= QS_PAINT;
+        }
+
+        if (!this->incoming_sent_messages.empty())
+        {
+            bits |= QS_SENDMESSAGE;
+        }
+
+        if (this->synthesized_wake_bits != bits)
+        {
+            this->synthesized_wake_bits = bits;
+            this->publish_client_thread_info();
+        }
+    }
+
+    void emulator_thread::note_message_poll(windows_emulator& win_emu, const uint32_t cleared_change_bits, const bool found_message)
+    {
+        // Note: kusd.refresh() is a no-op when KUSD MMIO interception is active (KVM/Unicorn), so derive the
+        // quantized KUSD tick count directly from the emulator clock using the active TickCountMultiplier.
+        const uint64_t multiplier = win_emu.process.kusd.access([](const KUSER_SHARED_DATA64& kusd) {
+            return kusd.TickCountMultiplier != 0 ? static_cast<uint64_t>(kusd.TickCountMultiplier) : 0x0fa00000ULL;
+        });
+        const auto duration_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(win_emu.clock().steady_now().time_since_epoch()).count());
+        const uint64_t tick_quad = (duration_ms << 24) / multiplier;
+        this->last_message_read_tick_ms = static_cast<uint32_t>((tick_quad * multiplier) >> 24);
+
+        if (this->teb64)
+        {
+            constexpr uint64_t k_ci_spinning_flag = 0x400ULL << 32; // TEB64+0x81C bit 0x400 (CI_SPINNING)
+            this->teb64->access([found_message](TEB64& teb) {
+                if (found_message)
+                {
+                    teb.Win32ClientInfo.arr[3] &= ~k_ci_spinning_flag;
+                }
+                else if (teb.Win32ClientInfo.arr[1] >= 0x64)
+                {
+                    teb.Win32ClientInfo.arr[3] |= k_ci_spinning_flag;
+                }
+                teb.Win32ClientInfo.arr[1] = 0;
+            });
+        }
+
+        if (win_emu.process.is_wow64_process && this->teb32)
+        {
+            this->teb32->access([](TEB32& teb) { teb.Win32ClientInfo[1] = 0; });
+        }
+
+        this->queue_status_changed_bits &= ~cleared_change_bits;
+        this->refresh_synthesized_wake_bits(win_emu);
+        this->publish_client_thread_info();
     }
 
     void emulator_thread::remove_window_messages(const hwnd window)
@@ -1404,6 +1468,12 @@ namespace sogen
         {
             return false;
         }
+
+        if (!this->user_timers.empty())
+        {
+            (void)this->synthesize_due_user_timer(win_emu);
+        }
+
         auto& clock = win_emu.clock();
 
         const auto complete_if_timed_out = [&](const NTSTATUS status) {
@@ -1670,6 +1740,11 @@ namespace sogen
                     });
                 }
 
+                const uint32_t cleared_bits =
+                    (this->await_msg->hwnd_filter == 0 && this->await_msg->filter_min == 0 && this->await_msg->filter_max == 0)
+                        ? ~0u
+                        : 0u;
+                this->note_message_poll(win_emu, cleared_bits, true);
                 this->mark_as_ready(m->message != WM_QUIT ? TRUE : FALSE);
                 return true;
             }
