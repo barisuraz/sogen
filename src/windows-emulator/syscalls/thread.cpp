@@ -1064,7 +1064,7 @@ namespace sogen
         NTSTATUS handle_NtSuspendThread(const syscall_context& c, const handle thread_handle,
                                         const emulator_object<ULONG> previous_suspend_count)
         {
-            if (const auto* managed = c.proc.managed_threads.get(thread_handle))
+            if (auto* managed = c.proc.managed_threads.get(thread_handle))
             {
                 auto* manager = c.win_emu.processes();
                 const auto result = manager ? manager->suspend_thread(managed->process, managed->thread_id, false)
@@ -1072,6 +1072,10 @@ namespace sogen
                 if (!result)
                 {
                     return STATUS_NOT_SUPPORTED;
+                }
+                if (!managed->resume_observed)
+                {
+                    ++managed->pending_suspends;
                 }
                 previous_suspend_count.write_if_valid(result.previous_count);
                 return STATUS_SUCCESS;
@@ -1122,8 +1126,15 @@ namespace sogen
 
                     sync_remote_section_mappings(c.win_emu, managed->process);
 
-                    if (managed->resume_observed)
+                    // A resume that balances an NtSuspendThread made while the process was still created suspended
+                    // (WOW64 suspends a 32-bit thread around reading its context) only lowers the count, as on Windows.
+                    // Only the resume that brings the creation suspend to zero starts the process.
+                    if (managed->resume_observed || managed->pending_suspends > 0)
                     {
+                        if (managed->pending_suspends > 0)
+                        {
+                            --managed->pending_suspends;
+                        }
                         const auto result = manager->suspend_thread(managed->process, managed->thread_id, true);
                         previous_suspend_count.write_if_valid(result ? result.previous_count : 0);
                         return STATUS_SUCCESS;

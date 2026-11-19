@@ -415,6 +415,9 @@ namespace sogen
         uint32_t process_id{};
         uint32_t thread_id{};
         bool resume_observed{};
+        // NtSuspendThread calls made before the first real resume; the NtResumeThread calls that balance them do not
+        // start the process.
+        uint32_t pending_suspends{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -423,6 +426,7 @@ namespace sogen
             buffer.write(this->process_id);
             buffer.write(this->thread_id);
             buffer.write(this->resume_observed);
+            buffer.write(this->pending_suspends);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -431,6 +435,7 @@ namespace sogen
             buffer.read(this->process_id);
             buffer.read(this->thread_id);
             buffer.read(this->resume_observed);
+            buffer.read(this->pending_suspends);
         }
     };
 
