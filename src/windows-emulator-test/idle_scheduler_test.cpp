@@ -2,13 +2,24 @@
 #include <syscall_utils.hpp>
 #include <utils/finally.hpp>
 
+#include <cstdlib>
 #include <future>
+#include <string>
 
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtGetContextThread(const syscall_context& c, handle thread_handle, emulator_object<CONTEXT64> thread_context);
     NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
     NTSTATUS handle_NtDelayExecution(const syscall_context& c, BOOLEAN alertable, emulator_object<LARGE_INTEGER> delay_interval);
+    NTSTATUS handle_NtCreateIoCompletion(const syscall_context& c, emulator_object<handle> io_completion_handle,
+                                         ACCESS_MASK desired_access,
+                                         emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                         ULONG number_of_concurrent_threads);
+    NTSTATUS handle_NtRemoveIoCompletion(const syscall_context& c, handle io_completion_handle,
+                                         emulator_object<emulator_pointer> key_context,
+                                         emulator_object<emulator_pointer> apc_context,
+                                         emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
+                                         emulator_object<LARGE_INTEGER> timeout);
 }
 
 namespace sogen::test
@@ -318,5 +329,48 @@ namespace sogen::test
         EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
         EXPECT_FALSE(this->thread->alerted);
         EXPECT_EQ(static_cast<uint64_t>(STATUS_ALERTED), this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
+    }
+
+    TEST_F(IdleSchedulerTest, IoCompletionTimeoutIsIncludedInIdleTimeSkip)
+    {
+        const char* prev_env = std::getenv("SOGEN_TIME_SKIP");
+        const std::optional<std::string> saved = prev_env ? std::optional<std::string>{prev_env} : std::nullopt;
+        setenv("SOGEN_TIME_SKIP", "1", 1);
+        const auto restore_env = utils::finally([&] {
+            if (saved)
+            {
+                setenv("SOGEN_TIME_SKIP", saved->c_str(), 1);
+            }
+            else
+            {
+                unsetenv("SOGEN_TIME_SKIP");
+            }
+        });
+
+        this->create(false);
+        const auto storage = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        const emulator_object<handle> port_out{this->emu->memory, storage};
+        const emulator_object<emulator_pointer> key_out{this->emu->memory, storage + 0x10};
+        const emulator_object<emulator_pointer> apc_out{this->emu->memory, storage + 0x20};
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> iosb{this->emu->memory, storage + 0x30};
+        const emulator_object<LARGE_INTEGER> timeout{this->emu->memory, storage + 0x50};
+        timeout.write({.QuadPart = -150000000LL});
+
+        const syscall_context call{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtCreateIoCompletion(call, port_out, 0x1F0003u,
+                                                        emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>>{this->emu->memory}, 1));
+        const auto port = port_out.read();
+        const auto before = this->emu->clock().steady_now();
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtRemoveIoCompletion(call, port, key_out, apc_out, iosb, timeout));
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_GE(this->emu->clock().steady_now(), before + std::chrono::seconds(15));
+        EXPECT_EQ(static_cast<uint64_t>(STATUS_TIMEOUT), this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
+
+        const auto* completion = this->emu->process.io_completions.get(port);
+        ASSERT_NE(nullptr, completion);
+        EXPECT_TRUE(completion->waiters.empty());
     }
 }

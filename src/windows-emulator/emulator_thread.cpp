@@ -1706,6 +1706,7 @@ namespace sogen
 
                 if (timeout_expired(wait) && !this->has_pending_alertable_apc())
                 {
+                    std::erase(completion->waiters, this->id);
                     // NtRemoveIoCompletionEx stores its count of 0 under try as well.
                     const auto status =
                         wait.type == io_completion_wait_type::remove_multiple

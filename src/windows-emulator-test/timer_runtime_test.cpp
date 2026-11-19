@@ -182,4 +182,31 @@ namespace sogen::test
         ASSERT_TRUE(entry->due_time.has_value());
         EXPECT_EQ(std::chrono::steady_clock::time_point::max(), *entry->due_time);
     }
+
+    TEST_F(TimerRuntimeTest, ExtendedTimerAllowsNullAndNonZeroReservedParameters)
+    {
+        const auto h = this->create(true);
+        const emulator_object<LARGE_INTEGER> due{this->emu->memory, this->storage + 0x100};
+        due.write({.QuadPart = -10000});
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetTimer2(this->context(), h, due, {this->emu->memory}, 0));
+        auto* entry = this->emu->process.timers.get(h);
+        ASSERT_NE(nullptr, entry);
+        EXPECT_TRUE(entry->due_time.has_value());
+
+        struct t2_params
+        {
+            uint32_t version;
+            uint32_t reserved;
+            int64_t no_wake_tolerance;
+        };
+        const t2_params wow64_dirty{.version = 0, .reserved = 0x70058e21u, .no_wake_tolerance = 0};
+        this->emu->memory.write_memory(this->storage + 0x240, &wow64_dirty, sizeof(wow64_dirty));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetTimer2(this->context(), h, due, {this->emu->memory}, this->storage + 0x240));
+
+        const t2_params bad_ver{.version = 1, .reserved = 0, .no_wake_tolerance = 0};
+        this->emu->memory.write_memory(this->storage + 0x260, &bad_ver, sizeof(bad_ver));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER_4,
+                  syscalls::handle_NtSetTimer2(this->context(), h, due, {this->emu->memory}, this->storage + 0x260));
+    }
 }

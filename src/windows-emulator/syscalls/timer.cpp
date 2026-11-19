@@ -255,10 +255,14 @@ namespace sogen
             {
                 return status;
             }
-            const auto options = emulator_object<timer_set_parameters>{c.emu, parameters}.read();
-            if (options.version != 0 || options.reserved != 0)
+            if (parameters != 0)
             {
-                return STATUS_INVALID_PARAMETER_4;
+                const auto options = emulator_object<timer_set_parameters>{c.emu, parameters}.read();
+                // Windows 11 32-bit ntdll/wow64 leaves T2_SET_PARAMETERS.Reserved uninitialized stack data.
+                if (options.version != 0)
+                {
+                    return STATUS_INVALID_PARAMETER_4;
+                }
             }
             const auto interval = period ? period.read().QuadPart : 0;
             if (interval < 0 || interval > std::numeric_limits<int64_t>::max() / 100)

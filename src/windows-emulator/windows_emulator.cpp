@@ -1163,27 +1163,41 @@ namespace sogen
         std::optional<host_clock::time_point> earliest{};
         uint32_t earliest_thread{};
         bool earliest_is_wait{};
+        const auto consider = [&](const host_clock::time_point due, const uint32_t tid, const bool is_wait) {
+            if (ahead(due) && (!earliest || due < *earliest))
+            {
+                earliest = due;
+                earliest_thread = tid;
+                earliest_is_wait = is_wait;
+            }
+        };
+
         for (const auto& thread : this->process.threads | std::views::values)
         {
-            if (thread.is_terminated() || thread.suspended > 0 || !thread.await_time || !ahead(*thread.await_time))
+            if (thread.is_terminated() || thread.suspended > 0)
             {
                 continue;
             }
-            if (!earliest || *thread.await_time < *earliest)
+            if (thread.await_time)
             {
-                earliest = *thread.await_time;
-                earliest_thread = thread.id;
-                earliest_is_wait = !thread.await_objects.empty() || thread.await_msg_mask.has_value() ||
-                                   thread.await_file_io.has_value() || thread.waiting_for_alert;
+                const bool is_wait = !thread.await_objects.empty() || thread.await_msg_mask.has_value() ||
+                                     thread.await_file_io.has_value() || thread.waiting_for_alert;
+                consider(*thread.await_time, thread.id, is_wait);
+            }
+            if (thread.await_io_completion && thread.await_io_completion->timeout)
+            {
+                consider(*thread.await_io_completion->timeout, thread.id, true);
+            }
+            if (thread.await_debug_event && thread.await_debug_event->timeout)
+            {
+                consider(*thread.await_debug_event->timeout, thread.id, true);
             }
         }
         for (const auto& timer : this->process.timers | std::views::values)
         {
-            if (timer.due_time && ahead(*timer.due_time) && (!earliest || *timer.due_time < *earliest))
+            if (timer.due_time)
             {
-                earliest = *timer.due_time;
-                earliest_thread = 0;
-                earliest_is_wait = false;
+                consider(*timer.due_time, 0, false);
             }
         }
 
