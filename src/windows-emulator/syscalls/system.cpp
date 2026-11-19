@@ -570,6 +570,48 @@ namespace sogen
             return peb ? peb->SessionId : 0;
         }
 
+        struct running_child
+        {
+            uint32_t pid;
+            std::u16string name;
+            std::vector<uint64_t> threads;
+        };
+
+        // The guest's own children that still run (the process manager runs them), once each. A loader that starts a
+        // process and then looks it up by id (.NET Process.GetProcessById) has to find it before it injects into it.
+        std::vector<running_child> running_children(const syscall_context& c)
+        {
+            std::vector<running_child> children;
+            auto* manager = c.win_emu.processes();
+            if (!manager)
+            {
+                return children;
+            }
+            for (const auto& child : c.proc.processes | std::views::values)
+            {
+                if (!child.process || std::ranges::any_of(children, [&](const running_child& r) { return r.pid == child.id; }))
+                {
+                    continue;
+                }
+                const auto status = manager->exit_status(child.process);
+                if (!status || status.status.has_value())
+                {
+                    continue;
+                }
+                running_child r{.pid = child.id, .name = child.image_name, .threads = {}};
+                for (const auto& thread : c.proc.managed_threads | std::views::values)
+                {
+                    // A debugger's handle is a second record of the same thread.
+                    if (thread.process_id == child.id && std::ranges::find(r.threads, thread.thread_id) == r.threads.end())
+                    {
+                        r.threads.push_back(thread.thread_id);
+                    }
+                }
+                children.push_back(std::move(r));
+            }
+            return children;
+        }
+
         NTSTATUS handle_system_basicprocess_information(const syscall_context& c, const uint64_t system_information,
                                                         const uint32_t system_information_length,
                                                         const emulator_object<uint32_t> return_length)
@@ -584,7 +626,7 @@ namespace sogen
                 c.vcpu.active_thread->teb64->access([&](const TEB64& teb) { process_id = teb.ClientId.UniqueProcess; });
             }
 
-            // The same processes as SystemProcessInformation (decoy_processes.hpp), then the guest.
+            // The same processes as SystemProcessInformation (decoy_processes.hpp), then the guest and its children.
             struct entry
             {
                 uint64_t pid;
@@ -600,6 +642,10 @@ namespace sogen
             entries.push_back({.pid = process_id,
                                .parent_pid = c.proc.parent_process_id,
                                .name = u8_to_u16(c.win_emu.mod_manager.executable->name)});
+            for (auto& child : running_children(c))
+            {
+                entries.push_back({.pid = child.pid, .parent_pid = process_id, .name = std::move(child.name)});
+            }
 
             const auto entry_size = [](const entry& e) {
                 return (sizeof(proc_t) + (e.name.size() + 1) * sizeof(char16_t) + 7) & ~static_cast<size_t>(7);
@@ -698,7 +744,7 @@ namespace sogen
                 const decoy_process* decoy;
             };
 
-            // The other processes of the desktop session first (decoy_processes.hpp), then the guest.
+            // The other processes of the desktop session first (decoy_processes.hpp), then the guest and its children.
             const auto own_session = own_session_id(c);
             std::vector<entry> entries;
             entries.reserve(decoy_processes.size() + 1);
@@ -723,6 +769,15 @@ namespace sogen
                                .name = u8_to_u16(c.win_emu.mod_manager.executable->name),
                                .threads = std::move(thread_ids),
                                .decoy = nullptr});
+            for (auto& child : running_children(c))
+            {
+                entries.push_back({.pid = child.pid,
+                                   .parent_pid = process_id,
+                                   .session_id = own_session,
+                                   .name = std::move(child.name),
+                                   .threads = std::move(child.threads),
+                                   .decoy = nullptr});
+            }
 
             const auto entry_size = [](const entry& e) {
                 const auto size = sizeof(proc_t) + e.threads.size() * sizeof(thread_t) + (e.name.size() + 1) * sizeof(char16_t);

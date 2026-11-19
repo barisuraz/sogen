@@ -20,6 +20,7 @@ namespace sogen
                     process.is_wow64_process = existing.is_wow64_process;
                     process.native_environment = existing.native_environment;
                     process.compatibility_environment = existing.compatibility_environment;
+                    process.image_name = existing.image_name;
                     break;
                 }
             }

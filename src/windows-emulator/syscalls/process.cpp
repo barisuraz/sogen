@@ -459,6 +459,7 @@ namespace sogen
                 result.native_environment != 0 ? (result.compatibility_environment != 0) : child_is_wow64;
             child.native_environment = result.native_environment;
             child.compatibility_environment = result.compatibility_environment;
+            child.image_name = application_path.leaf();
             const auto child_process_handle = c.proc.processes.store(std::move(child));
 
             if (auto* debugger = c.proc.debug_objects.get(debug_object_handle))
