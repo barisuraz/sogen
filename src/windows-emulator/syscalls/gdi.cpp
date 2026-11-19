@@ -3430,11 +3430,104 @@ namespace sogen
             return handle_value;
         }
 
+        namespace
+        {
+            bool is_valid_dib_bit_count(const uint16_t bpp)
+            {
+                return bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32;
+            }
+
+            void write_default_dib_palette(const syscall_context& c, const emulator_pointer info, const uint32_t bi_size,
+                                           const uint16_t bit_count, const uint32_t max_info)
+            {
+                if (bit_count > 8)
+                {
+                    return;
+                }
+
+                const uint32_t entries = 1u << bit_count;
+                const size_t palette_bytes = static_cast<size_t>(entries) * 4u;
+                if (max_info != 0 && static_cast<uint64_t>(bi_size) + palette_bytes > max_info)
+                {
+                    return;
+                }
+
+                std::vector<uint8_t> table(palette_bytes, 0);
+                for (uint32_t i = 0; i < entries; ++i)
+                {
+                    const uint8_t shade = static_cast<uint8_t>((i * 255u) / (entries - 1u));
+                    table[i * 4 + 0] = shade;
+                    table[i * 4 + 1] = shade;
+                    table[i * 4 + 2] = shade;
+                }
+                c.emu.write_memory(info + bi_size, table.data(), table.size());
+            }
+
+            void encode_dib_scanline(const uint32_t* source, const uint32_t width, const uint16_t bit_count,
+                                     std::vector<uint8_t>& row)
+            {
+                std::fill(row.begin(), row.end(), uint8_t{0});
+                if (bit_count == 32)
+                {
+                    std::memcpy(row.data(), source, static_cast<size_t>(width) * sizeof(uint32_t));
+                    return;
+                }
+
+                for (uint32_t x = 0; x < width; ++x)
+                {
+                    const uint32_t px = source[x];
+                    const uint8_t b = static_cast<uint8_t>(px);
+                    const uint8_t g = static_cast<uint8_t>(px >> 8);
+                    const uint8_t r = static_cast<uint8_t>(px >> 16);
+
+                    switch (bit_count)
+                    {
+                    case 1:
+                        if ((px & 0x00FFFFFFu) != 0)
+                        {
+                            row[x / 8u] |= static_cast<uint8_t>(0x80u >> (x & 7u));
+                        }
+                        break;
+                    case 4: {
+                        const uint8_t nibble = static_cast<uint8_t>(((r * 77u + g * 150u + b * 29u) >> 8) >> 4);
+                        row[x / 2u] |= (x & 1u) == 0u ? static_cast<uint8_t>(nibble << 4) : nibble;
+                        break;
+                    }
+                    case 8:
+                        row[x] = static_cast<uint8_t>((r * 77u + g * 150u + b * 29u) >> 8);
+                        break;
+                    case 16: {
+                        const uint16_t r5 = static_cast<uint16_t>((r * 31u + 127u) / 255u);
+                        const uint16_t g5 = static_cast<uint16_t>((g * 31u + 127u) / 255u);
+                        const uint16_t b5 = static_cast<uint16_t>((b * 31u + 127u) / 255u);
+                        const uint16_t rgb555 = static_cast<uint16_t>((r5 << 10) | (g5 << 5) | b5);
+                        row[x * 2u + 0] = static_cast<uint8_t>(rgb555);
+                        row[x * 2u + 1] = static_cast<uint8_t>(rgb555 >> 8);
+                        break;
+                    }
+                    case 24:
+                        row[x * 3u + 0] = b;
+                        row[x * 3u + 1] = g;
+                        row[x * 3u + 2] = r;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+        }
+
         int handle_NtGdiGetDIBitsInternal(const syscall_context& c, const hdc /*dc*/, const handle bitmap, const uint32_t start_scan,
                                           const uint32_t scan_lines, const emulator_pointer bits, const emulator_pointer info,
-                                          const uint32_t /*usage*/, const uint32_t max_bits, const uint32_t /*max_info*/)
+                                          const uint32_t /*usage*/, const uint32_t max_bits, const uint32_t max_info)
         {
             if (info == 0)
+            {
+                return 0;
+            }
+
+            const uint32_t bi_size = c.emu.read_memory<uint32_t>(info);
+            if (bi_size < sizeof(EMU_BITMAPINFOHEADER))
             {
                 return 0;
             }
@@ -3444,20 +3537,34 @@ namespace sogen
             {
                 return 0;
             }
-            const auto& surface = it->second;
+            auto& surface = it->second;
+            sync_surface_from_guest_dib(c, surface);
 
-            // With a buffer, the caller's header describes the requested format, and a negative height asks for top-down rows.
             int32_t requested_height = 0;
-            if (bits != 0)
+            uint16_t requested_bpp = 0;
+            c.emu.read_memory(info + 8, &requested_height, sizeof(requested_height));
+            c.emu.read_memory(info + 14, &requested_bpp, sizeof(requested_bpp));
+
+            uint16_t bit_count = 0;
+            if (is_valid_dib_bit_count(requested_bpp))
             {
-                c.emu.read_memory(info + 8, &requested_height, sizeof(requested_height));
+                bit_count = requested_bpp;
             }
-            const bool top_down = requested_height < 0;
+            else if (requested_bpp == 0)
+            {
+                bit_count = is_valid_dib_bit_count(surface.guest_bpp) ? surface.guest_bpp : static_cast<uint16_t>(32);
+            }
+            else
+            {
+                return 0;
+            }
+
+            // A negative height asks for top-down rows when writing pixels.
+            const bool top_down = bits != 0 && requested_height < 0;
 
             const auto bi_width = static_cast<int32_t>(surface.width);
             const auto bi_height = top_down ? -static_cast<int32_t>(surface.height) : static_cast<int32_t>(surface.height);
             const uint16_t planes = 1;
-            const uint16_t bit_count = surface.guest_bpp == 1 ? 1 : 32;
             const uint32_t compression = 0; // BI_RGB
             const auto stride = dib_stride(surface.width, bit_count);
             const auto size_image = static_cast<uint32_t>(stride * surface.height);
@@ -3468,6 +3575,11 @@ namespace sogen
             c.emu.write_memory(info + 16, &compression, sizeof(compression));
             c.emu.write_memory(info + 20, &size_image, sizeof(size_image));
 
+            if (bit_count <= 8 && (bits != 0 || requested_bpp != 0))
+            {
+                write_default_dib_palette(c, info, bi_size, bit_count, max_info);
+            }
+
             // Query mode: report geometry only.
             if (bits == 0 || surface.width == 0 || surface.height == 0)
             {
@@ -3475,6 +3587,7 @@ namespace sogen
             }
 
             uint32_t copied = 0;
+            std::vector<uint8_t> packed_row(stride);
             for (uint32_t row = 0; row < scan_lines; ++row)
             {
                 const uint32_t dib_row = start_scan + row;
@@ -3489,22 +3602,8 @@ namespace sogen
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
                 const auto* source = surface.pixels.data() + static_cast<size_t>(src_y) * surface.width;
-                if (bit_count == 1)
-                {
-                    std::vector<uint8_t> packed_row(stride);
-                    for (uint32_t x = 0; x < surface.width; ++x)
-                    {
-                        if ((source[x] & 0x00FFFFFFu) != 0)
-                        {
-                            packed_row[x / 8u] |= static_cast<uint8_t>(0x80u >> (x & 7u));
-                        }
-                    }
-                    c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
-                }
-                else
-                {
-                    c.emu.write_memory(bits + dst_offset, source, stride);
-                }
+                encode_dib_scanline(source, surface.width, bit_count, packed_row);
+                c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
                 ++copied;
             }
 
