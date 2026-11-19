@@ -924,10 +924,20 @@ namespace sogen
         abi.return_value(emu, return_register);
     }
 
+    void emulator_thread::finish_sent_message_wait(const uint64_t result)
+    {
+        this->mark_as_ready(STATUS_SUCCESS);
+        this->pending_status.reset();
+        this->pending_sent_message_result = result;
+    }
+
     void emulator_thread::mark_as_ready(const NTSTATUS status)
     {
         ++this->ended_waits;
         this->pending_status = status;
+        this->pending_sent_message_result.reset();
+        this->await_sent_message_reply.reset();
+        this->await_sent_message_target_tid = 0;
         this->message_wait_return_register.reset();
         this->await_time = {};
         this->await_objects = {};
@@ -1313,6 +1323,7 @@ namespace sogen
         }
 
         this->client_thread_info->access([&](USER_CLIENTTHREADINFO& info) {
+            info.flags = this->incoming_sent_messages.empty() ? 0u : 1u;
             info.change_bits = static_cast<uint16_t>(this->queue_status_changed_bits);
             info.wake_bits = static_cast<uint16_t>(this->message_queue_status_bits);
             info.focus_window = this->focus_window;
@@ -1373,6 +1384,26 @@ namespace sogen
         }
 
         auto& process = win_emu.process;
+
+        if (this->await_sent_message_reply.has_value())
+        {
+            const auto* target = process.find_thread_by_id(this->await_sent_message_target_tid);
+            if (!target || target->is_terminated())
+            {
+                this->finish_sent_message_wait(0);
+                return true;
+            }
+
+            return false;
+        }
+
+        constexpr DWORD qs_sendmessage = 0x0040;
+        const bool awaiting_sent_messages =
+            this->await_msg.has_value() || (this->await_msg_mask.has_value() && (*this->await_msg_mask & qs_sendmessage) != 0);
+        if (!this->incoming_sent_messages.empty() && this->message_wait_return_register.has_value() && awaiting_sent_messages)
+        {
+            return false;
+        }
         auto& clock = win_emu.clock();
 
         const auto complete_if_timed_out = [&](const NTSTATUS status) {
@@ -1660,6 +1691,11 @@ namespace sogen
         {
             context.abi().return_value(emu, static_cast<uint64_t>(*this->pending_status));
             this->pending_status.reset();
+        }
+        if (this->pending_sent_message_result.has_value())
+        {
+            context.abi().return_value(emu, *this->pending_sent_message_result);
+            this->pending_sent_message_result.reset();
         }
     }
 

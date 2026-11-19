@@ -1547,6 +1547,25 @@ namespace sogen
             }
         }
 
+        const auto cancel_sent_messages = [&](std::vector<pending_sent_message>& queue) {
+            for (const auto& req : queue)
+            {
+                if (req.scratch_text != 0 && thread.memory_ptr)
+                {
+                    thread.memory_ptr->release_memory(req.scratch_text, 0);
+                }
+
+                if (auto* sender = this->find_thread_by_id(req.sender_thread_id);
+                    sender && sender->await_sent_message_reply == req.request_id)
+                {
+                    sender->finish_sent_message_wait(0);
+                }
+            }
+            queue.clear();
+        };
+        cancel_sent_messages(thread.incoming_sent_messages);
+        cancel_sent_messages(thread.running_sent_messages);
+
         for (auto i = this->windows.begin(); i != this->windows.end();)
         {
             if (i->second.thread_id != thread.id)

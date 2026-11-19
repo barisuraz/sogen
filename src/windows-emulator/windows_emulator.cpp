@@ -593,7 +593,8 @@ namespace sogen
             const auto has_pending_status = thread.pending_status.has_value();
             const auto can_dispatch_apcs = thread.apc_alertable && !thread.pending_apcs.empty();
             const auto can_run_message_hook = !is_ready && thread.message_wait_return_register.has_value() &&
-                                              (win_emu.has_low_level_hook_work(thread.id) || thread.has_hooked_message(win_emu));
+                                              (win_emu.has_low_level_hook_work(thread.id) || thread.has_hooked_message(win_emu) ||
+                                               thread.has_incoming_sent_message());
 
             if (!is_ready && !force && !can_dispatch_apcs && !can_run_message_hook)
             {

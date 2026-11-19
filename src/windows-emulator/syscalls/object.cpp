@@ -876,6 +876,12 @@ namespace sogen
                 return wait_failed;
             }
 
+            constexpr DWORD qs_sendmessage = 0x0040;
+            if ((wake_mask & qs_sendmessage) != 0 && dispatch_incoming_sent_message(c, callback_id::NtUserMsgWaitForMultipleObjectsEx))
+            {
+                return {};
+            }
+
             if (wake_mask != 0 && dispatch_low_level_hook(c, callback_id::NtUserMsgWaitForMultipleObjectsEx))
             {
                 return {};
@@ -938,7 +944,10 @@ namespace sogen
                                                            const emulator_object<handle> handles, const DWORD timeout,
                                                            const DWORD wake_mask, const DWORD flags)
         {
-            complete_low_level_hook(c);
+            if (!complete_incoming_sent_message(c))
+            {
+                complete_low_level_hook(c);
+            }
             return handle_NtUserMsgWaitForMultipleObjectsEx(c, count, handles, timeout, wake_mask, flags);
         }
 

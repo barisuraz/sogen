@@ -14,4 +14,8 @@ namespace sogen
     // The completion returns the message the hook left.
     bool dispatch_get_message_hook(const syscall_context& c, callback_id completion_id, const msg& message, UINT remove_flags);
     msg complete_get_message_hook(const syscall_context& c);
+
+    // Cross-thread SendMessage requests queued onto the window-owning thread, dispatched inside its message pump.
+    bool dispatch_incoming_sent_message(const syscall_context& c, callback_id completion_id);
+    bool complete_incoming_sent_message(const syscall_context& c);
 }

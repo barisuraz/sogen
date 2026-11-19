@@ -875,6 +875,27 @@ namespace sogen
             return c.win_emu.memory.try_write_memory(result_info, &result, sizeof(result));
         }
 
+        bool write_send_message_result_info(const syscall_context& c, const uint64_t result_info, const DWORD type, const uint64_t result,
+                                            const bool succeeded = true)
+        {
+            if (result_info == 0)
+            {
+                return true;
+            }
+
+            if (type == FNID_SENDMESSAGEWTOOPTION || type == FNID_SENDMESSAGEFF)
+            {
+                // user32!SendMessageTimeoutW (x64) and wow64win!whNtUserMessageCall (WoW64) both pass a 24-byte
+                // {fuFlags, uTimeout, lRet, lResult} block at result_info and read lRet (+0x08) and lResult (+0x10).
+                const uint64_t l_ret = succeeded ? TRUE : FALSE;
+                const bool wrote_ret = c.win_emu.memory.try_write_memory(result_info + 0x08, &l_ret, sizeof(l_ret));
+                const bool wrote_res = c.win_emu.memory.try_write_memory(result_info + 0x10, &result, sizeof(result));
+                return wrote_ret && wrote_res;
+            }
+
+            return write_message_call_result(c, result_info, result);
+        }
+
         uint64_t copy_text_to_buffer(const syscall_context& c, const std::u16string_view text, const uint64_t character_count,
                                      const uint64_t buffer, const bool ansi)
         {
@@ -5008,85 +5029,147 @@ namespace sogen
                 return write_message_call_result(c, result_info, result) ? TRUE : FALSE;
             }
 
+            const auto prepare_payload = [&](uint64_t& scratch_text) -> uint64_t {
+                uint64_t dispatch_l_param = l_param;
+                const bool caller_unicode = ansi == FALSE;
+
+                if (msg == WM_SETTEXT)
+                {
+                    if (l_param == 0)
+                    {
+                        update_window_title(c, *win, {});
+                    }
+                    else if (ansi)
+                    {
+                        update_window_title(c, *win, cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param)));
+                    }
+                    else
+                    {
+                        update_window_title(c, *win, read_string<char16_t>(c.win_emu.memory, l_param));
+                    }
+
+                    // Deliver the text in the target proc's encoding (caller's is `ansi`, proc's is
+                    // unicode_proc): when they differ, re-encode into a scratch guest buffer so a wide proc
+                    // never reads ANSI as UTF-16. Freed on callback completion.
+                    if (l_param != 0 && caller_unicode != win->unicode_proc)
+                    {
+                        if (win->unicode_proc)
+                        {
+                            const auto wide = cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param));
+                            const auto bytes = (wide.size() + 1) * sizeof(char16_t);
+                            scratch_text =
+                                c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
+                            c.win_emu.memory.write_memory(scratch_text, wide.c_str(), bytes);
+                        }
+                        else
+                        {
+                            const auto narrow = u16_to_cp1252(read_string<char16_t>(c.win_emu.memory, l_param));
+                            const auto bytes = narrow.size() + 1;
+                            scratch_text =
+                                c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
+                            c.win_emu.memory.write_memory(scratch_text, narrow.c_str(), bytes);
+                        }
+                        dispatch_l_param = scratch_text;
+                    }
+                }
+                else if (msg == WM_GETTEXT && l_param != 0 && w_param != 0 && caller_unicode != win->unicode_proc)
+                {
+                    const auto proc_char_size = win->unicode_proc ? sizeof(char16_t) : sizeof(char);
+                    const auto bytes = (w_param + 1) * proc_char_size;
+                    scratch_text = c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
+                    if (scratch_text != 0)
+                    {
+                        dispatch_l_param = scratch_text;
+                    }
+                }
+
+                return dispatch_l_param;
+            };
+
             if (win->wnd_proc == 0)
             {
-                return handle_default_window_proc_message(c, *win, msg, w_param, l_param, ansi);
+                const auto result = handle_default_window_proc_message(c, *win, msg, w_param, l_param, ansi);
+                return write_send_message_result_info(c, result_info, type, result, true) ? result : 0;
             }
 
             if (win->thread_id != c.vcpu.active_thread->id)
             {
-                // TODO: This is a bit incorrect. We're supposed to wait until the message is received, but this is fine for a first
-                //       minimal version.
+                auto* target = c.proc.find_thread_by_id(win->thread_id);
+                if (!target || target->is_terminated())
+                {
+                    (void)write_send_message_result_info(c, result_info, type, 0, false);
+                    return 0;
+                }
+
                 if (type == FNID_SENDMESSAGECALLBACK)
                 {
-                    if (auto* t = c.proc.find_thread_by_id(win->thread_id))
+                    if (msg == WM_SETTEXT)
                     {
-                        sogen::msg queued_message{};
-                        queued_message.window = hwnd;
-                        queued_message.message = msg;
-                        queued_message.wParam = w_param;
-                        queued_message.lParam = l_param;
-                        t->post_message(c.win_emu, queued_message);
-                        return TRUE;
+                        if (l_param == 0)
+                        {
+                            update_window_title(c, *win, {});
+                        }
+                        else if (ansi)
+                        {
+                            update_window_title(c, *win, cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param)));
+                        }
+                        else
+                        {
+                            update_window_title(c, *win, read_string<char16_t>(c.win_emu.memory, l_param));
+                        }
                     }
+
+                    sogen::msg queued_message{};
+                    queued_message.window = hwnd;
+                    queued_message.message = msg;
+                    queued_message.wParam = w_param;
+                    queued_message.lParam = l_param;
+                    target->post_message(c.win_emu, queued_message);
+                    return TRUE;
                 }
 
-                return 0;
+                // Break mutual cross-thread SendMessage cycles cleanly with default handling instead of deadlocking.
+                const emulator_thread* cursor = target;
+                for (size_t depth = 0; depth < 64 && cursor && cursor->await_sent_message_reply.has_value(); ++depth)
+                {
+                    if (cursor->await_sent_message_target_tid == c.thread().id)
+                    {
+                        const auto fallback = handle_default_window_proc_message(c, *win, msg, w_param, l_param, ansi);
+                        (void)write_send_message_result_info(c, result_info, type, fallback, true);
+                        return fallback;
+                    }
+                    cursor = c.proc.find_thread_by_id(cursor->await_sent_message_target_tid);
+                }
+
+                uint64_t scratch_text = 0;
+                const auto dispatch_l_param = prepare_payload(scratch_text);
+
+                auto& sender = c.thread();
+                const auto request_id = sender.next_sent_message_id++;
+                target->incoming_sent_messages.push_back(pending_sent_message{
+                    .request_id = request_id,
+                    .sender_thread_id = sender.id,
+                    .window = hwnd,
+                    .message = msg,
+                    .w_param = w_param,
+                    .caller_l_param = l_param,
+                    .dispatch_l_param = dispatch_l_param,
+                    .scratch_text = scratch_text,
+                    .result_info = result_info,
+                    .type = type,
+                    .ansi = ansi,
+                });
+                target->publish_client_thread_info();
+
+                sender.await_sent_message_reply = request_id;
+                sender.await_sent_message_target_tid = target->id;
+                c.win_emu.wake_idle_vcpu();
+                c.win_emu.yield_thread(c.vcpu, false);
+                return {};
             }
 
-            uint64_t dispatch_l_param = l_param;
             uint64_t scratch_text = 0;
-            const bool caller_unicode = ansi == FALSE;
-
-            if (msg == WM_SETTEXT)
-            {
-                if (l_param == 0)
-                {
-                    update_window_title(c, *win, {});
-                }
-                else if (ansi)
-                {
-                    update_window_title(c, *win, cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param)));
-                }
-                else
-                {
-                    update_window_title(c, *win, read_string<char16_t>(c.win_emu.memory, l_param));
-                }
-
-                // Deliver the text in the target proc's encoding (caller's is `ansi`, proc's is
-                // unicode_proc): when they differ, re-encode into a scratch guest buffer so a wide proc
-                // never reads ANSI as UTF-16. Freed in completion_NtUserMessageCall.
-                if (l_param != 0 && caller_unicode != win->unicode_proc)
-                {
-                    if (win->unicode_proc)
-                    {
-                        const auto wide = cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param));
-                        const auto bytes = (wide.size() + 1) * sizeof(char16_t);
-                        scratch_text =
-                            c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
-                        c.win_emu.memory.write_memory(scratch_text, wide.c_str(), bytes);
-                    }
-                    else
-                    {
-                        const auto narrow = u16_to_cp1252(read_string<char16_t>(c.win_emu.memory, l_param));
-                        const auto bytes = narrow.size() + 1;
-                        scratch_text =
-                            c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
-                        c.win_emu.memory.write_memory(scratch_text, narrow.c_str(), bytes);
-                    }
-                    dispatch_l_param = scratch_text;
-                }
-            }
-            else if (msg == WM_GETTEXT && l_param != 0 && w_param != 0 && caller_unicode != win->unicode_proc)
-            {
-                const auto proc_char_size = win->unicode_proc ? sizeof(char16_t) : sizeof(char);
-                const auto bytes = (w_param + 1) * proc_char_size;
-                scratch_text = c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
-                if (scratch_text != 0)
-                {
-                    dispatch_l_param = scratch_text;
-                }
-            }
+            const auto dispatch_l_param = prepare_payload(scratch_text);
 
             message_call_state state{};
             state.window = hwnd;
@@ -5094,6 +5177,38 @@ namespace sogen
             state.scratch_text = scratch_text;
             dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, msg, w_param, dispatch_l_param);
             return {};
+        }
+
+        uint64_t finalize_sent_or_local_message_payload(const syscall_context& c, const hwnd win_handle, const UINT msg,
+                                                        const uint64_t w_param, const uint64_t caller_l_param, const BOOL ansi,
+                                                        uint64_t& scratch_text, const uint64_t callback_result)
+        {
+            std::optional<uint64_t> converted_text_length{};
+            if (scratch_text != 0)
+            {
+                if (msg == WM_GETTEXT)
+                {
+                    const auto capacity = static_cast<size_t>(std::min<uint64_t>(w_param, std::numeric_limits<size_t>::max()));
+                    auto text = ansi ? read_string<char16_t>(c.win_emu.memory, scratch_text, capacity)
+                                     : cp1252_to_u16(read_string<char>(c.win_emu.memory, scratch_text, capacity));
+                    text.erase(std::min(text.find(u'\0'), text.size()));
+                    converted_text_length = copy_text_to_buffer(c, text, w_param, caller_l_param, ansi != FALSE);
+                }
+
+                c.win_emu.memory.release_memory(scratch_text, 0);
+                scratch_text = 0;
+            }
+
+            if (msg == WM_PAINT)
+            {
+                if (auto* win = c.proc.windows.get(win_handle))
+                {
+                    (void)handle_NtGdiFlush(c);
+                    present_existing_guest_window_surface(c, *win);
+                }
+            }
+
+            return converted_text_length.value_or(callback_result);
         }
 
         uint64_t completion_NtUserMessageCall(const syscall_context& c, const hwnd hwnd, const UINT msg, const uint64_t w_param,
@@ -5111,29 +5226,9 @@ namespace sogen
                 return write_message_call_result(c, result_info, 0) ? TRUE : FALSE;
             }
 
-            std::optional<uint64_t> converted_text_length{};
-            if (state.scratch_text != 0)
-            {
-                if (state.message == WM_GETTEXT)
-                {
-                    const auto capacity = static_cast<size_t>(std::min<uint64_t>(w_param, std::numeric_limits<size_t>::max()));
-                    auto text = ansi ? read_string<char16_t>(c.win_emu.memory, state.scratch_text, capacity)
-                                     : cp1252_to_u16(read_string<char>(c.win_emu.memory, state.scratch_text, capacity));
-                    text.erase(std::min(text.find(u'\0'), text.size()));
-                    converted_text_length = copy_text_to_buffer(c, text, w_param, l_param, ansi != FALSE);
-                }
-
-                c.win_emu.memory.release_memory(state.scratch_text, 0);
-                state.scratch_text = 0;
-            }
-            if (state.message == WM_PAINT)
-            {
-                if (auto* win = c.proc.windows.get(state.window))
-                {
-                    (void)handle_NtGdiFlush(c);
-                    present_existing_guest_window_surface(c, *win);
-                }
-            }
+            const auto result =
+                finalize_sent_or_local_message_payload(c, state.window, state.message, w_param, l_param, ansi, state.scratch_text,
+                                                       c.get_callback_result<uint64_t>());
 
             if (type == FNID_SENDMESSAGECALLBACK)
             {
@@ -5157,7 +5252,7 @@ namespace sogen
                         args.pwnd = win->guest.value();
                         args.msg = msg;
                         args.wParam = callback_info.data;
-                        args.lParam = c.get_callback_result<uint64_t>();
+                        args.lParam = result;
                         args.xParam = callback_info.callback;
                         args.xpfnProc = c.proc.dispatch_client_message;
 
@@ -5170,7 +5265,8 @@ namespace sogen
                 return TRUE;
             }
 
-            return converted_text_length.value_or(c.get_callback_result<uint64_t>());
+            (void)write_send_message_result_info(c, result_info, type, result, true);
+            return result;
         }
 
         bool read_combo_box_info(const syscall_context& c, const emulator_pointer combo_box_info, const size_t required_size,
@@ -5379,6 +5475,11 @@ namespace sogen
         BOOL handle_NtUserGetMessage(const syscall_context& c, const emulator_object<msg> message, const hwnd hwnd,
                                      const UINT msg_filter_min, const UINT msg_filter_max)
         {
+            if (dispatch_incoming_sent_message(c, callback_id::NtUserGetMessage))
+            {
+                return {};
+            }
+
             if (dispatch_low_level_hook(c, callback_id::NtUserGetMessage))
             {
                 return {};
@@ -5415,13 +5516,21 @@ namespace sogen
                 return hooked.message != WM_QUIT ? TRUE : FALSE;
             }
 
-            complete_low_level_hook(c);
+            if (!complete_incoming_sent_message(c))
+            {
+                complete_low_level_hook(c);
+            }
             return handle_NtUserGetMessage(c, message, hwnd, msg_filter_min, msg_filter_max);
         }
 
         BOOL handle_NtUserPeekMessage(const syscall_context& c, const emulator_object<msg> message, const hwnd hwnd,
                                       const UINT msg_filter_min, const UINT msg_filter_max, const UINT remove_message)
         {
+            if (dispatch_incoming_sent_message(c, callback_id::NtUserPeekMessage))
+            {
+                return {};
+            }
+
             if (dispatch_low_level_hook(c, callback_id::NtUserPeekMessage))
             {
                 return {};
@@ -5456,12 +5565,20 @@ namespace sogen
                 return TRUE;
             }
 
-            complete_low_level_hook(c);
+            if (!complete_incoming_sent_message(c))
+            {
+                complete_low_level_hook(c);
+            }
             return handle_NtUserPeekMessage(c, message, hwnd, msg_filter_min, msg_filter_max, remove_message);
         }
 
         BOOL handle_NtUserWaitMessage(const syscall_context& c)
         {
+            if (dispatch_incoming_sent_message(c, callback_id::NtUserWaitMessage))
+            {
+                return {};
+            }
+
             if (dispatch_low_level_hook(c, callback_id::NtUserWaitMessage))
             {
                 return {};
@@ -5481,7 +5598,10 @@ namespace sogen
 
         BOOL completion_NtUserWaitMessage(const syscall_context& c)
         {
-            complete_low_level_hook(c);
+            if (!complete_incoming_sent_message(c))
+            {
+                complete_low_level_hook(c);
+            }
             return handle_NtUserWaitMessage(c);
         }
 
@@ -9611,6 +9731,72 @@ namespace sogen
         {
             return FALSE;
         }
+    }
+
+    bool dispatch_incoming_sent_message(const syscall_context& c, const callback_id completion_id)
+    {
+        auto& t = c.thread();
+        while (!t.incoming_sent_messages.empty())
+        {
+            auto req = std::move(t.incoming_sent_messages.front());
+            t.incoming_sent_messages.erase(t.incoming_sent_messages.begin());
+            t.publish_client_thread_info();
+
+            auto* win = c.proc.windows.get(req.window);
+            if (!win || win->wnd_proc == 0)
+            {
+                if (req.scratch_text != 0)
+                {
+                    c.win_emu.memory.release_memory(req.scratch_text, 0);
+                    req.scratch_text = 0;
+                }
+
+                const auto fallback =
+                    win ? handle_default_window_proc_message(c, *win, req.message, req.w_param, req.caller_l_param, req.ansi) : 0;
+                (void)write_send_message_result_info(c, req.result_info, req.type, fallback, win != nullptr);
+                if (auto* sender = c.proc.find_thread_by_id(req.sender_thread_id);
+                    sender && sender->await_sent_message_reply == req.request_id)
+                {
+                    sender->finish_sent_message_wait(fallback);
+                    c.win_emu.wake_idle_vcpu();
+                }
+                continue;
+            }
+
+            req.callback_depth = static_cast<uint32_t>(t.callback_stack.size());
+            const auto message = req.message;
+            const auto w_param = req.w_param;
+            const auto dispatch_l_param = req.dispatch_l_param;
+            t.running_sent_messages.push_back(std::move(req));
+            dispatch_window_message(c, completion_id, nullptr, *win, message, w_param, dispatch_l_param);
+            return true;
+        }
+
+        return false;
+    }
+
+    bool complete_incoming_sent_message(const syscall_context& c)
+    {
+        auto& t = c.thread();
+        if (t.running_sent_messages.empty() || t.running_sent_messages.back().callback_depth != t.callback_stack.size())
+        {
+            return false;
+        }
+
+        auto req = std::move(t.running_sent_messages.back());
+        t.running_sent_messages.pop_back();
+
+        const auto result = syscalls::finalize_sent_or_local_message_payload(
+            c, req.window, req.message, req.w_param, req.caller_l_param, req.ansi, req.scratch_text, c.get_callback_result<uint64_t>());
+        (void)write_send_message_result_info(c, req.result_info, req.type, result, true);
+
+        if (auto* sender = c.proc.find_thread_by_id(req.sender_thread_id); sender && sender->await_sent_message_reply == req.request_id)
+        {
+            sender->finish_sent_message_wait(result);
+            c.win_emu.wake_idle_vcpu();
+        }
+
+        return true;
     }
 
 } // namespace sogen

@@ -255,6 +255,54 @@ namespace sogen
         }
     };
 
+    struct pending_sent_message
+    {
+        uint64_t request_id{};
+        uint32_t sender_thread_id{};
+        uint32_t callback_depth{};
+        hwnd window{};
+        UINT message{};
+        uint64_t w_param{};
+        uint64_t caller_l_param{};
+        uint64_t dispatch_l_param{};
+        uint64_t scratch_text{};
+        uint64_t result_info{};
+        DWORD type{};
+        BOOL ansi{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->request_id);
+            buffer.write(this->sender_thread_id);
+            buffer.write(this->callback_depth);
+            buffer.write(this->window);
+            buffer.write(this->message);
+            buffer.write(this->w_param);
+            buffer.write(this->caller_l_param);
+            buffer.write(this->dispatch_l_param);
+            buffer.write(this->scratch_text);
+            buffer.write(this->result_info);
+            buffer.write(this->type);
+            buffer.write(this->ansi);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->request_id);
+            buffer.read(this->sender_thread_id);
+            buffer.read(this->callback_depth);
+            buffer.read(this->window);
+            buffer.read(this->message);
+            buffer.read(this->w_param);
+            buffer.read(this->caller_l_param);
+            buffer.read(this->dispatch_l_param);
+            buffer.read(this->scratch_text);
+            buffer.read(this->result_info);
+            buffer.read(this->type);
+            buffer.read(this->ansi);
+        }
+    };
+
     enum class callback_id : uint32_t
     {
         Invalid = 0,
@@ -523,6 +571,19 @@ namespace sogen
         uint32_t message_queue_status_bits{};
         uint32_t queue_status_changed_bits{};
 
+        uint64_t next_sent_message_id{1};
+        std::vector<pending_sent_message> incoming_sent_messages{};
+        std::vector<pending_sent_message> running_sent_messages{};
+        std::optional<uint64_t> await_sent_message_reply{};
+        uint32_t await_sent_message_target_tid{};
+        std::optional<uint64_t> pending_sent_message_result{};
+
+        bool has_incoming_sent_message() const
+        {
+            return !this->incoming_sent_messages.empty();
+        }
+
+        void finish_sent_message_wait(uint64_t result);
         void mark_as_ready(NTSTATUS status);
         void remember_message_wait(cpu_interface& emu, const windows_arch_abi& abi);
         void restart_message_wait(cpu_interface& emu, const windows_arch_abi& abi);
@@ -692,6 +753,12 @@ namespace sogen
             buffer.write(this->message_queue_status_bit_counts);
             buffer.write(this->message_queue_status_bits);
             buffer.write(this->queue_status_changed_bits);
+            buffer.write(this->next_sent_message_id);
+            buffer.write_vector(this->incoming_sent_messages);
+            buffer.write_vector(this->running_sent_messages);
+            buffer.write_optional(this->await_sent_message_reply);
+            buffer.write(this->await_sent_message_target_tid);
+            buffer.write_optional(this->pending_sent_message_result);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -780,6 +847,12 @@ namespace sogen
             buffer.read(this->message_queue_status_bit_counts);
             buffer.read(this->message_queue_status_bits);
             buffer.read(this->queue_status_changed_bits);
+            buffer.read(this->next_sent_message_id);
+            buffer.read_vector(this->incoming_sent_messages);
+            buffer.read_vector(this->running_sent_messages);
+            buffer.read_optional(this->await_sent_message_reply);
+            buffer.read(this->await_sent_message_target_tid);
+            buffer.read_optional(this->pending_sent_message_result);
         }
 
         void leak_memory()
