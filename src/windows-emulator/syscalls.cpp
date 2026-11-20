@@ -326,6 +326,8 @@ namespace sogen
         NTSTATUS handle_NtOpenProcessTokenEx(const syscall_context& c, handle process_handle, ACCESS_MASK desired_access,
                                              ULONG /*handle_attributes*/, emulator_object<handle> token_handle);
         NTSTATUS handle_NtTerminateProcess(const syscall_context& c, handle process_handle, NTSTATUS exit_status);
+        NTSTATUS handle_NtSuspendProcess(const syscall_context& c, handle process_handle);
+        NTSTATUS handle_NtResumeProcess(const syscall_context& c, handle process_handle);
         NTSTATUS handle_NtCreateUserProcess(const syscall_context& c, emulator_object<handle> process_handle,
                                             emulator_object<handle> thread_handle, ACCESS_MASK process_desired_access,
                                             ACCESS_MASK thread_desired_access,
@@ -1725,6 +1727,8 @@ namespace sogen
         add_handler(NtContinue);
         add_handler(NtContinueEx);
         add_handler(NtTerminateProcess);
+        add_handler(NtSuspendProcess);
+        add_handler(NtResumeProcess);
         add_handler(NtFlushProcessWriteBuffers);
         add_handler(NtWriteFile);
         add_handler(NtCancelIoFileEx);

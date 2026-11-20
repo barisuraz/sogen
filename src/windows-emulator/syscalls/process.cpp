@@ -1584,6 +1584,89 @@ namespace sogen
             return STATUS_NOT_SUPPORTED;
         }
 
+        NTSTATUS handle_NtSuspendProcess(const syscall_context& c, const handle process_handle)
+        {
+            if (c.proc.is_current_process_handle(process_handle))
+            {
+                for (auto& thread : c.proc.threads | std::views::values)
+                {
+                    if (!thread.is_terminated() && thread.suspended < 0x7F)
+                    {
+                        thread.suspended += 1;
+                    }
+                }
+                if (c.vcpu.active_thread && !c.vcpu.active_thread->is_terminated())
+                {
+                    c.win_emu.yield_thread(c.vcpu);
+                }
+                return STATUS_SUCCESS;
+            }
+
+            const auto* managed = c.proc.processes.get(process_handle);
+            if (managed && managed->process)
+            {
+                auto* manager = c.win_emu.processes();
+                if (!manager)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+                const auto err = manager->suspend_process(managed->process);
+                return err == process_error::unavailable ? STATUS_NOT_SUPPORTED : map_process_error(err);
+            }
+
+            if (decoy_process_from_handle(process_handle) || process_handle == PARENT_PROCESS_HANDLE ||
+                process_handle == STEAM_PROCESS_HANDLE)
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            return STATUS_INVALID_HANDLE;
+        }
+
+        NTSTATUS handle_NtResumeProcess(const syscall_context& c, const handle process_handle)
+        {
+            if (c.proc.is_current_process_handle(process_handle))
+            {
+                bool woke = false;
+                for (auto& thread : c.proc.threads | std::views::values)
+                {
+                    if (!thread.is_terminated() && thread.suspended > 0)
+                    {
+                        --thread.suspended;
+                        if (thread.suspended == 0)
+                        {
+                            woke = true;
+                        }
+                    }
+                }
+                if (woke)
+                {
+                    c.win_emu.wake_idle_vcpu();
+                }
+                return STATUS_SUCCESS;
+            }
+
+            const auto* managed = c.proc.processes.get(process_handle);
+            if (managed && managed->process)
+            {
+                auto* manager = c.win_emu.processes();
+                if (!manager)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+                sync_remote_section_mappings(c.win_emu, managed->process);
+                return map_process_error(manager->resume_process(managed->process));
+            }
+
+            if (decoy_process_from_handle(process_handle) || process_handle == PARENT_PROCESS_HANDLE ||
+                process_handle == STEAM_PROCESS_HANDLE)
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            return STATUS_INVALID_HANDLE;
+        }
+
         NTSTATUS handle_NtFlushProcessWriteBuffers(const syscall_context& /*c*/)
         {
             return STATUS_SUCCESS;

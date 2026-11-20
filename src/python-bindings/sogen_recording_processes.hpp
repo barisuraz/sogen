@@ -316,6 +316,24 @@ namespace sogen::py
             return process_error::none;
         }
 
+        process_error suspend_process(const managed_process process) override
+        {
+            const std::scoped_lock lock{this->mutex_};
+            auto* recorded = this->find(process);
+            if (!recorded)
+            {
+                return process_error::invalid_process;
+            }
+
+            if (recorded->child && recorded->child->target)
+            {
+                (void)recorded->child->target->suspend_thread(recorded->thread_id, false);
+            }
+
+            ++recorded->suspend_count;
+            return process_error::none;
+        }
+
         process_error terminate_process(const managed_process process, const uint64_t exit_code) override
         {
             const std::scoped_lock lock{this->mutex_};

@@ -335,6 +335,10 @@ namespace sogen
 
         virtual process_create_result create_process(process_create_request request) = 0;
         virtual process_error resume_process(managed_process process) = 0;
+        virtual process_error suspend_process(managed_process /*process*/)
+        {
+            return process_error::unavailable;
+        }
         virtual process_error terminate_process(managed_process process, uint64_t exit_code) = 0;
         virtual process_exit_status_result exit_status(managed_process process) const = 0;
         virtual process_memory_result allocate_memory(managed_process process, uint64_t address, uint64_t size,
