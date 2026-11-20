@@ -1205,6 +1205,8 @@ namespace sogen
                     return this->ioctl_set_information(win_emu, c);
                 case AFD_ADDRESS_LIST_QUERY:
                     return ioctl_address_list_query(win_emu, c);
+                case AFD_QUERY_RECEIVE_INFO:
+                    return this->ioctl_query_receive_info(win_emu, c);
                 case AFD_GET_INFORMATION:
                 case AFD_QUERY_HANDLES:
                 case AFD_TRANSPORT_IOCTL:
@@ -2060,6 +2062,39 @@ namespace sogen
                 {
                     status_block block{};
                     block.Information = static_cast<uint32_t>(sent_data);
+                    c.io_status_block.write(block);
+                }
+
+                return STATUS_SUCCESS;
+            }
+
+            NTSTATUS ioctl_query_receive_info(windows_emulator& win_emu, const io_device_context& c) const
+            {
+                if (!this->s_)
+                {
+                    return STATUS_INVALID_CONNECTION;
+                }
+
+                if (c.output_buffer_length < sizeof(AFD_RECEIVE_INFORMATION))
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                if (!c.output_buffer)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                AFD_RECEIVE_INFORMATION info{};
+                info.BytesAvailable = this->s_->bytes_available();
+                info.ExpeditedBytesAvailable = 0;
+                win_emu.emu().write_memory(c.output_buffer, &info, sizeof(info));
+
+                if (c.io_status_block)
+                {
+                    status_block block{};
+                    block.Status = STATUS_SUCCESS;
+                    block.Information = sizeof(info);
                     c.io_status_block.write(block);
                 }
 

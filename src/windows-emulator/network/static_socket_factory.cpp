@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <deque>
 #include <queue>
 #include <span>
@@ -306,6 +307,24 @@ namespace sogen
                         std::copy_n(q.begin(), n, data.begin());
                         this->error = 0;
                         return static_cast<sent_size>(n);
+                    }
+
+                    uint32_t bytes_available() override
+                    {
+                        if (this->pipe)
+                        {
+                            const auto& q = this->is_server_side ? this->pipe->client_to_server : this->pipe->server_to_client;
+                            return static_cast<uint32_t>(std::min<size_t>(q.size(), std::numeric_limits<uint32_t>::max()));
+                        }
+
+                        const auto& packets = this->factory->state->packets;
+                        const auto it = packets.find(get_queue_key(this->a));
+                        if (it != packets.end() && !it->second.empty())
+                        {
+                            return static_cast<uint32_t>(std::min<size_t>(it->second.front().second.size(), std::numeric_limits<uint32_t>::max()));
+                        }
+
+                        return 0;
                     }
 
                     sent_size recv(std::span<std::byte> data) override

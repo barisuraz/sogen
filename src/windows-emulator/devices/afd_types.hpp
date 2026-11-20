@@ -175,6 +175,14 @@ namespace sogen
         ULONG PollEvents;
     };
 
+    struct AFD_RECEIVE_INFORMATION
+    {
+        ULONG BytesAvailable;
+        ULONG ExpeditedBytesAvailable;
+    };
+
+    static_assert(sizeof(AFD_RECEIVE_INFORMATION) == 8);
+
 #define _AFD_REQUEST(ioctl)             ((((ULONG)(ioctl)) >> 2) & 0x03FF)
 #define _AFD_BASE(ioctl)                ((((ULONG)(ioctl)) >> 12) & 0xFFFFF)
 

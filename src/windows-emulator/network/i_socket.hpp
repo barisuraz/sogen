@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <network/socket.hpp>
 
@@ -39,6 +40,12 @@ namespace sogen
             {
                 (void)data;
                 return -1;
+            }
+
+            // Bytes immediately readable on the socket (FIONREAD); 0 when none or unsupported.
+            virtual uint32_t bytes_available()
+            {
+                return 0;
             }
         };
     }

@@ -1,6 +1,10 @@
 #include "socket_wrapper.hpp"
 #include <cassert>
 
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#endif
+
 namespace sogen
 {
 
@@ -132,6 +136,29 @@ namespace sogen
         sent_size socket_wrapper::peek(std::span<std::byte> data)
         {
             return ::recv(this->socket_.get_socket(), reinterpret_cast<char*>(data.data()), static_cast<send_size>(data.size()), MSG_PEEK);
+        }
+
+        uint32_t socket_wrapper::bytes_available()
+        {
+            if (!this->socket_.is_valid())
+            {
+                return 0;
+            }
+#ifdef _WIN32
+            u_long available = 0;
+            if (::ioctlsocket(this->socket_.get_socket(), FIONREAD, &available) != 0)
+            {
+                return 0;
+            }
+            return static_cast<uint32_t>(available);
+#else
+            int available = 0;
+            if (::ioctl(this->socket_.get_socket(), FIONREAD, &available) != 0 || available < 0)
+            {
+                return 0;
+            }
+            return static_cast<uint32_t>(available);
+#endif
         }
 
         sent_size socket_wrapper::recvfrom(address& source, std::span<std::byte> data)
