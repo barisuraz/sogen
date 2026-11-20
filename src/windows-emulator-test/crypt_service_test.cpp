@@ -15,6 +15,7 @@ namespace sogen::test
         constexpr std::array<uint8_t, 16> cert_protect_interface{0xd4, 0xa7, 0x72, 0x0d, 0x48, 0x61, 0xd1, 0x11,
                                                                  0xb4, 0xaa, 0x00, 0xc0, 0x4f, 0xb6, 0x6e, 0xa0};
         constexpr uint32_t cert_protect_procedure = 0;
+        constexpr uint32_t init_roots_function = 1;
         constexpr uint32_t trigger_prefetch_function = 1000;
 
         class CryptServiceTest : public RpcProtocolTest
@@ -132,5 +133,31 @@ namespace sogen::test
         EXPECT_EQ(error_invalid_parameter, this->prepare_for_call(u"{F750E6C3-38EE-11D1-85E5-00C04FC295E}"));
         EXPECT_EQ(error_invalid_parameter, this->prepare_for_call(u"{F750E6C3-38EE-11D1-85E5-00C04FC295EG}"));
         EXPECT_EQ(error_invalid_parameter, this->prepare_for_call(u"(F750E6C3-38EE-11D1-85E5-00C04FC295EE)"));
+    }
+
+    TEST_F(CryptServiceTest, InitRootsSucceedsWithoutOutput)
+    {
+        for (const auto width : {utils::aligned_binary_writer::pointer_size_32, utils::aligned_binary_writer::pointer_size_64})
+        {
+            this->bind(u"\\RPC Control\\keysvc", cert_protect_interface, width);
+            const auto reply = this->call(cert_protect_procedure, this->cert_protect_request(init_roots_function));
+            ASSERT_EQ(STATUS_SUCCESS, reply.status);
+            ASSERT_TRUE(reply.payload.has_value());
+
+            const auto& payload = *reply.payload;
+            const auto output_offset = reply_header_size + width;
+            EXPECT_EQ(0u, width == utils::aligned_binary_writer::pointer_size_32 ? read<uint32_t>(payload, reply_header_size)
+                                                                                 : read<uint64_t>(payload, reply_header_size));
+            EXPECT_EQ(0u, read<uint32_t>(payload, output_offset));
+            EXPECT_EQ(0u, read<uint32_t>(payload, output_offset + sizeof(uint32_t)));
+            EXPECT_EQ(output_offset + 2 * sizeof(uint32_t), payload.size());
+        }
+    }
+
+    TEST_F(CryptServiceTest, UnknownCertProtectFunctionReturnsNotSupported)
+    {
+        this->bind(u"\\RPC Control\\keysvc", cert_protect_interface, utils::aligned_binary_writer::pointer_size_64);
+        const auto reply = this->call(cert_protect_procedure, this->cert_protect_request(999));
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, reply.status);
     }
 }

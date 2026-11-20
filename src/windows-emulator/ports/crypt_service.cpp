@@ -26,6 +26,8 @@ namespace sogen
         // cryptsvc serves this function itself (CryptnetUrlCacheSvcTriggerPreFetch): while its URL cache service runs,
         // which CertProtectStart starts with the service, it only queues a background job for it and reports success;
         // before that it fails with ERROR_SERVICE_NOT_ACTIVE. The port answers as a running CryptSvc does.
+        // crypt32 invokes CERT_PROT_INIT_ROOTS_FUNC_ID (1) to initialize protected root store state.
+        constexpr uint32_t k_cert_protect_init_roots = 1;
         constexpr uint32_t k_cert_protect_trigger_prefetch = 1000;
 
         constexpr uint32_t k_error_success = 0;
@@ -167,7 +169,7 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            if (function_id != k_cert_protect_trigger_prefetch)
+            if (function_id != k_cert_protect_init_roots && function_id != k_cert_protect_trigger_prefetch)
             {
                 win_emu.log.print(color::gray, "Unimplemented ICertProtect function: %u\n", function_id);
                 return STATUS_NOT_SUPPORTED;
