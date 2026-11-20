@@ -734,6 +734,17 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        NTSTATUS handle_NtFlushKey(const syscall_context& c, const handle key_handle)
+        {
+            const auto* key = c.proc.registry_keys.get(key_handle);
+            if (!key)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
         namespace
         {
             NTSTATUS notify_change_keys(const syscall_context& c, const handle key_handle, const ULONG subordinate_count,

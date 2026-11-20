@@ -13,6 +13,7 @@ namespace sogen::syscalls
                                   emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> value_name, ULONG title_index, ULONG type,
                                   uint64_t data, ULONG data_size);
     NTSTATUS handle_NtDeleteKey(const syscall_context& c, handle key_handle);
+    NTSTATUS handle_NtFlushKey(const syscall_context& c, handle key_handle);
     NTSTATUS handle_NtDeleteValueKey(const syscall_context& c, handle key_handle,
                                      emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> value_name);
     NTSTATUS handle_NtProtectVirtualMemory(const syscall_context& c, handle process_handle, emulator_object<uint64_t> base_address,
@@ -667,5 +668,14 @@ namespace sogen::test
         this->set_value(this->watched, u"A");
         EXPECT_EQ(static_cast<uint32_t>(block32.read().Status), static_cast<uint32_t>(STATUS_NOTIFY_ENUM_DIR));
         EXPECT_EQ(block.read().Information, untouched_status_block);
+    }
+
+    TEST_F(RegistryChangeNotificationTest, NtFlushKeyValidatesHandle)
+    {
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtFlushKey(this->context(), this->watched));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFlushKey(this->context(), handle{}));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFlushKey(this->context(), handle{.bits = 0x123456}));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), this->watched));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFlushKey(this->context(), this->watched));
     }
 } // namespace sogen::test
