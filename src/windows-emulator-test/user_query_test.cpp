@@ -16,6 +16,7 @@ namespace sogen::syscalls
                                                        uint32_t size);
     uint32_t handle_NtUserGetKeyState(const syscall_context& c, int32_t virtual_key);
     uint32_t handle_NtUserSendInput(const syscall_context& c, uint32_t input_count, emulator_pointer inputs, int32_t input_size);
+    uint32_t handle_NtUserCountClipboardFormats();
 }
 
 namespace sogen::test
@@ -540,5 +541,10 @@ namespace sogen::test
     {
         EXPECT_EQ(0u, this->key_state(0x100));
         EXPECT_EQ(87u, this->last_error()); // ERROR_INVALID_PARAMETER
+    }
+
+    TEST_F(UserQueryTest, CountClipboardFormatsReportsEmptyClipboard)
+    {
+        EXPECT_EQ(0u, syscalls::handle_NtUserCountClipboardFormats());
     }
 }

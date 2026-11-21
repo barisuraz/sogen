@@ -853,6 +853,7 @@ namespace sogen
         uint32_t handle_NtUserGetClipboardSequenceNumber();
         BOOL handle_NtUserOpenClipboard();
         BOOL handle_NtUserCloseClipboard();
+        uint32_t handle_NtUserCountClipboardFormats();
         BOOL handle_NtUserEmptyClipboard();
         BOOL handle_NtUserAddClipboardFormatListener(const syscall_context& c, hwnd window);
         BOOL handle_NtUserRemoveClipboardFormatListener(const syscall_context& c, hwnd window);
@@ -2242,6 +2243,7 @@ namespace sogen
         add_handler(NtUserGetClipboardSequenceNumber);
         add_handler(NtUserOpenClipboard);
         add_handler(NtUserCloseClipboard);
+        add_handler(NtUserCountClipboardFormats);
         add_handler(NtUserEmptyClipboard);
         add_handler(NtUserAddClipboardFormatListener);
         add_handler(NtUserRemoveClipboardFormatListener);

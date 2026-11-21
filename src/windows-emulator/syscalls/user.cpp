@@ -8909,6 +8909,11 @@ namespace sogen
             return TRUE;
         }
 
+        uint32_t handle_NtUserCountClipboardFormats()
+        {
+            return 0;
+        }
+
         BOOL handle_NtUserEmptyClipboard()
         {
             return TRUE;
