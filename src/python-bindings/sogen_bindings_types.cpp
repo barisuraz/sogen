@@ -36,6 +36,9 @@ namespace sogen::py
             .value("pagefile_section_view", memory_region_kind::pagefile_section_view)
             .value("section_image", memory_region_kind::section_image)
             .value("mmio", memory_region_kind::mmio)
+            .value("host_reserved", memory_region_kind::host_reserved)
+            .value("placeholder", memory_region_kind::placeholder)
+            .value("placeholder_backed_allocation", memory_region_kind::placeholder_backed_allocation)
             .export_values();
 
         nb::enum_<memory_violation_type>(m, "MemoryViolationType")

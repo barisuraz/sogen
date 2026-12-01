@@ -219,6 +219,8 @@ namespace sogen::py
                          [](const sogen_windows_emulator& self) { return static_cast<int>(self.native().last_stop_reason()); })
             .def_prop_ro("last_stop_detail", [](const sogen_windows_emulator& self) { return self.native().last_stop_detail(); })
             .def_prop_ro("backend_name", [](const sogen_windows_emulator& self) { return self.native().emu().get_name(); })
+            .def_prop_ro("uses_instruction_precision",
+                         [](const sogen_windows_emulator& self) { return self.native().uses_instruction_precision(); })
             // The process parameters' ImagePathName: create_application(image_path_name=...) when it names the
             // application, else the case-folded application path.
             .def_prop_ro("image_path_name",

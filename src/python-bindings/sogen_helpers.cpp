@@ -285,6 +285,9 @@ namespace sogen::py
             // An elevated administrator token (TokenElevation, TokenElevationTypeFull, high integrity, Administrators
             // enabled) instead of the filtered, medium-integrity token of the same administrator member.
             settings.elevated = get_kwarg<bool>(kwargs, "elevated", false);
+            // Per-instruction precision (exact instruction counts, a host call per guest instruction on FEX). Off, a
+            // JIT backend runs whole translated blocks; syscalls, address hooks and the report are unchanged.
+            settings.use_instruction_precision = get_kwarg<bool>(kwargs, "use_instruction_precision", true);
             return settings;
         }
 
