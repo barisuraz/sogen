@@ -147,6 +147,13 @@ namespace sogen
             return false;
         }
 
+        // The guest asked to flush the instruction cache for [address, address + size) (NtFlushInstructionCache): code there
+        // may have been rewritten by the guest itself. A backend that keeps translations of guest code drops the ones of
+        // that range; the others have nothing to do.
+        virtual void invalidate_translated_code(uint64_t /*address*/, size_t /*size*/)
+        {
+        }
+
         // For tracked memory whose CPU cache lines may be stale, e.g. after a non-coherent device wrote it: the next access
         // to each part of [address, address + size) first cleans and invalidates its cache lines.
         virtual void invalidate_cache_on_access(uint64_t /*address*/, size_t /*size*/)

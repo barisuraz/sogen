@@ -2331,6 +2331,20 @@ namespace sogen::fex
             return true;
         }
 
+        // Guest stores to code FEX has already translated are not seen here (FEXCore's mtrack mode expects the frontend to
+        // write-protect translated pages; this backend does not), so a guest that patches code it has run keeps running the
+        // old translation until it says so: Windows code that rewrites code calls FlushInstructionCache, and the 32-bit CLR
+        // does after every precode and stub patch. Without this, CLR startup looped in ThePreStub forever.
+        void invalidate_translated_code(const uint64_t address, const size_t size) override
+        {
+            const auto invalidation = this->lock_code_invalidation();
+            const exclusive_tables_lock lock(this->tables_mutex_);
+            if (this->range_has_code(address, size))
+            {
+                this->invalidate_code_range(address, size);
+            }
+        }
+
         bool write_guest_memory(uint64_t address, const void* data, size_t size)
         {
             if (!this->is_range_mapped(address, size))

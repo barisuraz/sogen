@@ -1675,10 +1675,13 @@ namespace sogen
         NTSTATUS handle_NtFlushInstructionCache(const syscall_context& c, const handle process_handle,
                                                 const emulator_object<uint64_t> base_address, const uint64_t region_size)
         {
-            (void)c;
-            (void)process_handle;
-            (void)base_address;
-            (void)region_size;
+            // Only the backend can act on it (see memory_interface::invalidate_translated_code). A flush without a range
+            // (base 0: the whole process) or of another process is left as before.
+            const auto base = base_address.value();
+            if (base != 0 && region_size != 0 && c.proc.is_current_process_handle(process_handle))
+            {
+                c.emu.memory().invalidate_translated_code(base, static_cast<size_t>(region_size));
+            }
             return STATUS_SUCCESS;
         }
     }
