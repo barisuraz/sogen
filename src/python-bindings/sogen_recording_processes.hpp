@@ -109,6 +109,11 @@ namespace sogen::py
             uint64_t compat_env{};
             uint64_t native_params{};
             uint64_t compat_params{};
+            // An unstaged child that knows its image (stub_image): the initial thread context its suspended thread
+            // answers, updated by every set, as a WOW64_CONTEXT or CONTEXT64 (stub_wow64).
+            bool stub_image{};
+            bool stub_wow64{};
+            std::vector<uint8_t> stub_context{};
             std::unique_ptr<staged_child> child{};
 
             std::vector<std::string> injection_kinds() const
@@ -279,6 +284,14 @@ namespace sogen::py
                     }
                     slot.stage_error = std::move(error);
                 }
+            }
+
+            if (!this->entries_[index].staged)
+            {
+                // Not staged (no factory, the limit, or a backend that cannot hold a second emulator, such as FEX):
+                // answer the PEB and the suspended thread as Windows would, so a hollowing loader gets through
+                // GetThreadContext / ReadProcessMemory(peb.ImageBaseAddress) and its writes land in the scratch pages.
+                seed_stub_process(this->entries_[index]);
             }
 
             const auto& slot = this->entries_[index];
@@ -563,6 +576,12 @@ namespace sogen::py
             {
                 return recorded->child->target->get_thread_context(thread_id, wow64);
             }
+            // Only the initial thread exists in a stub, and only in the shape of its image (a 32-bit context of a
+            // native 64-bit child, or the reverse, is not answered).
+            if (recorded->stub_image && thread_id == recorded->thread_id && wow64 == recorded->stub_wow64)
+            {
+                return {.context = recorded->stub_context};
+            }
             return {.error = process_error::unavailable};
         }
 
@@ -583,6 +602,13 @@ namespace sogen::py
                     ++recorded->context_sets;
                 }
                 return err;
+            }
+            if (recorded->stub_image && thread_id == recorded->thread_id && wow64 == recorded->stub_wow64 &&
+                context.size() >= recorded->stub_context.size())
+            {
+                merge_stub_context(*recorded, context);
+                ++recorded->context_sets;
+                return process_error::none;
             }
             return process_error::unavailable;
         }
@@ -700,6 +726,11 @@ namespace sogen::py
                 return err;
             }
             ++recorded->unmapped_views;
+            // NtUnmapViewOfSection takes any address inside the view.
+            const uint64_t page_addr = address & ~(page_size - 1);
+            std::erase_if(recorded->tracked_allocations, [&](const tracked_allocation& alloc) {
+                return alloc.type == mem_image && alloc.base <= page_addr && page_addr - alloc.base < alloc.size;
+            });
             return process_error::none;
         }
 
@@ -1074,6 +1105,147 @@ namespace sogen::py
                 }
                 offset += chunk;
             }
+        }
+
+        // Where a stub child's PEB lives. On Windows a WOW64 process has its 32-bit PEB one page above the 64-bit one.
+        static constexpr uint64_t stub_peb = 0x7FFD0000;
+        static constexpr uint64_t stub_stack_top = 0x7FFC0000;
+        static constexpr uint32_t mem_image = 0x1000000;
+        static constexpr size_t wow64_context_size = 0x2CC; // sizeof(WOW64_CONTEXT)
+        static constexpr size_t context64_size = 0x4D0;     // sizeof(CONTEXT64)
+
+        template <typename T>
+        static void put(std::vector<uint8_t>& bytes, const size_t offset, const T value)
+        {
+            std::memcpy(bytes.data() + offset, &value, sizeof(T));
+        }
+
+        template <typename T>
+        static void put_scratch(entry& recorded, const uint64_t address, const T value)
+        {
+            std::array<uint8_t, sizeof(T)> raw{};
+            std::memcpy(raw.data(), &value, sizeof(T));
+            write_scratch_pages(recorded, address, raw);
+        }
+
+        // The PEB, the mapped image and the suspended initial thread of a child that is not run, from what the starter
+        // read in the image's headers. Without an image base (the program could not be read) the child stays as before:
+        // no PEB, and GetThreadContext fails.
+        static void seed_stub_process(entry& recorded)
+        {
+            const auto& req = recorded.request;
+            if (req.image_base == 0 || (req.image_is_pe32 && req.image_base > 0xFFFFFFFFULL))
+            {
+                return;
+            }
+
+            const bool wow64 = req.image_is_pe32;
+            recorded.stub_image = true;
+            recorded.stub_wow64 = wow64;
+            recorded.native_env = stub_peb;
+            recorded.compat_env = wow64 ? stub_peb + page_size : 0;
+
+            // PEB64.ImageBaseAddress (+0x10); a WOW64 process has the image base in both PEBs (PEB32 +0x08).
+            put_scratch<uint64_t>(recorded, recorded.native_env + 0x10, req.image_base);
+            if (wow64)
+            {
+                put_scratch<uint32_t>(recorded, recorded.compat_env + 0x08, static_cast<uint32_t>(req.image_base));
+            }
+
+            record_allocation(recorded, req.image_base, req.image_size ? req.image_size : page_size, memory_permission::read_exec,
+                              mem_image);
+
+            const uint64_t entry_point = req.image_base + req.image_entry_rva;
+            auto& ctx = recorded.stub_context;
+            if (wow64)
+            {
+                // A new WOW64 thread: EIP = ntdll32!RtlUserThreadStart, EAX = image entry point, EBX = PEB32.
+                ctx.assign(wow64_context_size, 0);
+                put<uint32_t>(ctx, 0x00, 0x1003F);        // CONTEXT_i386 | CONTEXT_ALL
+                put<uint16_t>(ctx, 0x1C, 0x27F);          // FloatSave.ControlWord
+                put<uint32_t>(ctx, 0x8C, 0x2B);           // SegGs
+                put<uint32_t>(ctx, 0x90, 0x53);           // SegFs
+                put<uint32_t>(ctx, 0x94, 0x2B);           // SegEs
+                put<uint32_t>(ctx, 0x98, 0x2B);           // SegDs
+                put<uint32_t>(ctx, 0xA4, static_cast<uint32_t>(recorded.compat_env)); // Ebx
+                put<uint32_t>(ctx, 0xB0, static_cast<uint32_t>(entry_point));        // Eax
+                put<uint32_t>(ctx, 0xB8, static_cast<uint32_t>(req.thread_start32));  // Eip
+                put<uint32_t>(ctx, 0xBC, 0x23);           // SegCs
+                put<uint32_t>(ctx, 0xC0, 0x202);          // EFlags
+                put<uint32_t>(ctx, 0xC4, static_cast<uint32_t>(stub_stack_top - 0x10)); // Esp
+                put<uint32_t>(ctx, 0xC8, 0x2B);           // SegSs
+                put<uint32_t>(ctx, 0xCC + 24, 0x1F80);    // ExtendedRegisters (FXSAVE) MXCSR
+            }
+            else
+            {
+                // A new x64 thread: RIP = ntdll!RtlUserThreadStart, RCX = image entry point, RDX = PEB.
+                ctx.assign(context64_size, 0);
+                put<uint32_t>(ctx, 0x30, 0x10001F);       // CONTEXT_AMD64 | CONTEXT_ALL
+                put<uint32_t>(ctx, 0x34, 0x1F80);         // MxCsr
+                put<uint16_t>(ctx, 0x38, 0x33);           // SegCs
+                put<uint16_t>(ctx, 0x3A, 0x2B);           // SegDs
+                put<uint16_t>(ctx, 0x3C, 0x2B);           // SegEs
+                put<uint16_t>(ctx, 0x3E, 0x53);           // SegFs
+                put<uint16_t>(ctx, 0x40, 0x2B);           // SegGs
+                put<uint16_t>(ctx, 0x42, 0x2B);           // SegSs
+                put<uint32_t>(ctx, 0x44, 0x200);          // EFlags
+                put<uint64_t>(ctx, 0x80, entry_point);    // Rcx
+                put<uint64_t>(ctx, 0x88, recorded.native_env); // Rdx
+                put<uint64_t>(ctx, 0x98, stub_stack_top - 0x28); // Rsp
+                put<uint64_t>(ctx, 0xF8, req.thread_start);      // Rip
+                put<uint16_t>(ctx, 0x100, 0x27F);         // FltSave.ControlWord
+                put<uint32_t>(ctx, 0x100 + 24, 0x1F80);   // FltSave.MxCsr
+            }
+        }
+
+        // SetThreadContext on a stub's thread: take the parts the new ContextFlags select (as the staged path does).
+        static void merge_stub_context(entry& recorded, const std::span<const uint8_t> context)
+        {
+            auto& ctx = recorded.stub_context;
+            const auto copy = [&](const size_t from, const size_t to) {
+                std::copy(context.begin() + static_cast<ptrdiff_t>(from), context.begin() + static_cast<ptrdiff_t>(to),
+                          ctx.begin() + static_cast<ptrdiff_t>(from));
+            };
+            const size_t flags_offset = recorded.stub_wow64 ? 0x00 : 0x30;
+            uint32_t flags{};
+            std::memcpy(&flags, context.data() + flags_offset, sizeof(flags));
+
+            if (recorded.stub_wow64)
+            {
+                if (flags & 0x10) copy(0x04, 0x1C);   // CONTEXT_DEBUG_REGISTERS
+                if (flags & 0x08) copy(0x1C, 0x8C);   // CONTEXT_FLOATING_POINT
+                if (flags & 0x04) copy(0x8C, 0x9C);   // CONTEXT_SEGMENTS
+                if (flags & 0x02) copy(0x9C, 0xB4);   // CONTEXT_INTEGER: Edi..Eax
+                if (flags & 0x01) copy(0xB4, 0xCC);   // CONTEXT_CONTROL: Ebp, Eip, SegCs, EFlags, Esp, SegSs
+                if (flags & 0x20) copy(0xCC, 0x2CC);  // CONTEXT_EXTENDED_REGISTERS
+            }
+            else
+            {
+                if (flags & 0x01)                     // CONTEXT_CONTROL
+                {
+                    copy(0x38, 0x3A);                 // SegCs
+                    copy(0x42, 0x48);                 // SegSs, EFlags
+                    copy(0x98, 0xA0);                 // Rsp
+                    copy(0xF8, 0x100);                // Rip
+                }
+                if (flags & 0x02)                     // CONTEXT_INTEGER: Rax..Rbx, Rbp..R15
+                {
+                    copy(0x78, 0x98);
+                    copy(0xA0, 0xF8);
+                }
+                if (flags & 0x04) copy(0x3A, 0x42);   // CONTEXT_SEGMENTS
+                if (flags & 0x08)                     // CONTEXT_FLOATING_POINT
+                {
+                    copy(0x34, 0x38);
+                    copy(0x100, 0x300);
+                }
+                if (flags & 0x10) copy(0x48, 0x78);   // CONTEXT_DEBUG_REGISTERS
+            }
+
+            uint32_t kept{};
+            std::memcpy(&kept, ctx.data() + flags_offset, sizeof(kept));
+            kept |= flags & 0x3F;
+            std::memcpy(ctx.data() + flags_offset, &kept, sizeof(kept));
         }
 
         static process_memory_read_result read_entry_memory(const entry& recorded, const uint64_t address, const uint64_t size)

@@ -52,13 +52,22 @@ namespace sogen
                 }
 
                 size_t flags_offset = offsetof(CONTEXT64, ContextFlags);
+                size_t expected_size = sizeof(CONTEXT64);
                 if (wow64)
                 {
                     flags_offset = offsetof(WOW64_CONTEXT, ContextFlags);
+                    expected_size = sizeof(WOW64_CONTEXT);
                 }
                 else if (dynamic_cast<arm64_cpu*>(&c.emu))
                 {
                     flags_offset = offsetof(arm64_context, ContextFlags);
+                    expected_size = sizeof(arm64_context);
+                }
+
+                // A context of another shape than the caller's must not be written past its buffer.
+                if (result.context.size() > expected_size)
+                {
+                    return STATUS_UNSUCCESSFUL;
                 }
 
                 const auto flags = c.emu.read_memory<DWORD>(context + flags_offset);

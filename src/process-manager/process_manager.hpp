@@ -120,6 +120,16 @@ namespace sogen
         uint32_t console_flags{};
         uint32_t window_flags{};
         uint32_t show_window_flags{};
+        // The image as the starter read it from the PE header (0 when it could not be read), and the thread start
+        // routines of the starter's ntdll (the same address in every process of a boot). A manager that cannot run the
+        // child answers the child's PEB and its suspended initial thread context from these, as Windows would. Not
+        // sent to a child.
+        uint64_t image_base{};
+        uint32_t image_size{};
+        uint32_t image_entry_rva{};
+        bool image_is_pe32{};
+        uint64_t thread_start{};
+        uint64_t thread_start32{};
     };
 
     struct process_create_result

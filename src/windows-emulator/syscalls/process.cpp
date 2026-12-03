@@ -21,6 +21,149 @@ namespace sogen
             constexpr USHORT executable_large_address_aware_image = 0x0022;
             constexpr ULONG process_create_flags_inherit_handles = 4;
 
+            struct image_start_info
+            {
+                uint16_t machine{};
+                uint64_t image_base{};
+                uint32_t image_size{};
+                uint32_t entry_rva{};
+                bool pe32{};
+            };
+
+            // Reads up to buffer.size() bytes at offset; the count read.
+            size_t read_file_at(const open_result& input, const uint64_t offset, const std::span<std::byte> buffer)
+            {
+                if (!input.file || !input.file->seek(static_cast<int64_t>(offset), SEEK_SET))
+                {
+                    return 0;
+                }
+                return input.file->read(buffer);
+            }
+
+            template <typename T>
+            T read_le(const std::span<const std::byte> bytes, const size_t offset)
+            {
+                T value{};
+                if (offset <= bytes.size() && sizeof(T) <= bytes.size() - offset)
+                {
+                    std::memcpy(&value, bytes.data() + offset, sizeof(T));
+                }
+                return value;
+            }
+
+            // Machine, ImageBase, SizeOfImage and AddressOfEntryPoint of a program, from its headers. Only an I386 PE32
+            // or an AMD64 PE32+ is answered: those are the children an x64 parent can have a context shape for.
+            std::optional<image_start_info> read_image_start_info(const file_system& file_sys, const windows_path& path)
+            {
+                const auto input = file_sys.open_read(path);
+                std::array<std::byte, 0x400> header{};
+                const auto got = read_file_at(input, 0, header);
+                const std::span<const std::byte> bytes{header.data(), got};
+
+                if (got < 0x40 || read_le<uint16_t>(bytes, 0) != 0x5A4D)
+                {
+                    return std::nullopt;
+                }
+                const size_t nt = read_le<uint32_t>(bytes, 0x3C);
+                const size_t opt = nt + 4 + 20; // signature, IMAGE_FILE_HEADER
+                if (nt > got || got - nt < 0x78 || read_le<uint32_t>(bytes, nt) != 0x4550)
+                {
+                    return std::nullopt;
+                }
+
+                image_start_info info{};
+                info.machine = read_le<uint16_t>(bytes, nt + 4);
+                const auto magic = read_le<uint16_t>(bytes, opt);
+                info.entry_rva = read_le<uint32_t>(bytes, opt + 16);
+                info.image_size = read_le<uint32_t>(bytes, opt + 56);
+                if (magic == 0x10B && info.machine == 0x14C) // IMAGE_FILE_MACHINE_I386
+                {
+                    info.pe32 = true;
+                    info.image_base = read_le<uint32_t>(bytes, opt + 28);
+                }
+                else if (magic == 0x20B && info.machine == 0x8664) // IMAGE_FILE_MACHINE_AMD64
+                {
+                    info.image_base = read_le<uint64_t>(bytes, opt + 24);
+                }
+                else
+                {
+                    return std::nullopt;
+                }
+                return info;
+            }
+
+            // The address of a named export of a PE32 DLL mapped at its preferred base, read from the file. Used for
+            // ntdll32!RtlUserThreadStart when the parent is a native process that has no ntdll32 of its own. Not the exact
+            // address: Sogen relocates ntdll32 into its 32-bit image range and Windows moves it per boot; it is plausible.
+            std::optional<uint64_t> find_pe32_export_at_preferred_base(const file_system& file_sys, const windows_path& path,
+                                                                       const std::string_view name)
+            {
+                const auto input = file_sys.open_read(path);
+                std::array<std::byte, 0x1000> header{};
+                const auto got = read_file_at(input, 0, header);
+                const std::span<const std::byte> h{header.data(), got};
+                if (got < 0x40 || read_le<uint16_t>(h, 0) != 0x5A4D)
+                {
+                    return std::nullopt;
+                }
+                const size_t nt = read_le<uint32_t>(h, 0x3C);
+                const size_t opt = nt + 4 + 20;
+                if (nt > got || got - nt < 0xF8 || read_le<uint32_t>(h, nt) != 0x4550 || read_le<uint16_t>(h, opt) != 0x10B)
+                {
+                    return std::nullopt;
+                }
+                const uint64_t image_base = read_le<uint32_t>(h, opt + 28);
+                const uint32_t export_rva = read_le<uint32_t>(h, opt + 96);
+                const size_t section_count = read_le<uint16_t>(h, nt + 6);
+                const size_t sections = opt + read_le<uint16_t>(h, nt + 20);
+                if (export_rva == 0)
+                {
+                    return std::nullopt;
+                }
+
+                // The section holding the export directory is read whole; names and tables live there in system DLLs.
+                std::vector<std::byte> data{};
+                uint32_t section_rva = 0;
+                for (size_t i = 0; i < section_count; ++i)
+                {
+                    const size_t s = sections + i * 40;
+                    const uint32_t va = read_le<uint32_t>(h, s + 12);
+                    const uint32_t raw_size = read_le<uint32_t>(h, s + 16);
+                    const uint32_t raw_ptr = read_le<uint32_t>(h, s + 20);
+                    if (raw_size != 0 && export_rva >= va && export_rva - va < raw_size && raw_size <= (16u << 20))
+                    {
+                        data.resize(raw_size);
+                        data.resize(read_file_at(input, raw_ptr, data));
+                        section_rva = va;
+                        break;
+                    }
+                }
+                const std::span<const std::byte> d{data};
+                const auto at = [&](const uint32_t rva) -> size_t { return rva >= section_rva ? rva - section_rva : SIZE_MAX; };
+                const size_t dir = at(export_rva);
+                const size_t name_count = std::min<size_t>(read_le<uint32_t>(d, dir + 24), d.size() / 4); // a damaged DLL
+                const size_t functions = at(read_le<uint32_t>(d, dir + 28));
+                const size_t names = at(read_le<uint32_t>(d, dir + 32));
+                const size_t ordinals = at(read_le<uint32_t>(d, dir + 36));
+                if (data.empty() || dir == SIZE_MAX || functions == SIZE_MAX || names == SIZE_MAX || ordinals == SIZE_MAX)
+                {
+                    return std::nullopt;
+                }
+                for (size_t i = 0; i < name_count; ++i)
+                {
+                    const size_t entry = at(read_le<uint32_t>(d, names + i * size_t{4}));
+                    if (entry >= d.size() || d.size() - entry <= name.size() ||
+                        std::memcmp(d.data() + entry, name.data(), name.size()) != 0 || d[entry + name.size()] != std::byte{0})
+                    {
+                        continue;
+                    }
+                    const uint16_t ordinal = read_le<uint16_t>(d, ordinals + i * size_t{2});
+                    const uint32_t rva = read_le<uint32_t>(d, functions + ordinal * size_t{4});
+                    return rva != 0 ? std::optional{image_base + rva} : std::nullopt;
+                }
+                return std::nullopt;
+            }
+
             struct process_io_counters
             {
                 uint64_t read_operation_count;
@@ -443,6 +586,28 @@ namespace sogen
 
             const auto image = pe_architecture_detector::detect_from_file(c.win_emu.file_sys, application_path);
             const auto child_is_wow64 = image.is_valid() && image.architecture == winpe::pe_arch::pe32;
+            // What an unstaged child answers is laid out as an x64 or WOW64 context, so only an x64 parent passes
+            // the image on; an ARM64 parent's child keeps no PEB and no context, as before.
+            if (c.proc.native_architecture == windows_guest_architecture::x86_64)
+            {
+                if (const auto header = read_image_start_info(c.win_emu.file_sys, application_path))
+                {
+                    request.image_base = header->image_base;
+                    request.image_size = header->image_size;
+                    request.image_entry_rva = header->entry_rva;
+                    request.image_is_pe32 = header->pe32;
+                    request.thread_start = c.proc.rtl_user_thread_start;
+                    request.thread_start32 = c.proc.rtl_user_thread_start32.value_or(0);
+                    if (header->pe32 && request.thread_start32 == 0)
+                    {
+                        request.thread_start32 =
+                            find_pe32_export_at_preferred_base(
+                                c.win_emu.file_sys, windows_path(c.win_emu.version.get_system_root()) / "SysWOW64" / "ntdll.dll",
+                                "RtlUserThreadStart")
+                                .value_or(0);
+                    }
+                }
+            }
 
             const auto result = manager->create_process(std::move(request));
             if (!result)
