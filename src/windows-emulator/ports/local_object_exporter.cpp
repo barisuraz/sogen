@@ -144,11 +144,11 @@ namespace sogen
                     {
                         return STATUS_ACCESS_VIOLATION;
                     }
-                    connect_reader reader(request, writer.pointer_size());
                     if (interface_id == endpoint_mapper_interface)
                     {
-                        return map_endpoint(procedure, reader, writer);
+                        return map_endpoint(procedure, request, writer);
                     }
+                    connect_reader reader(request, writer.pointer_size());
                     if (procedure == 6)
                     {
                         return this->allocate_apartment(win_emu, reader, writer);
@@ -242,17 +242,24 @@ namespace sogen
                 }
             };
 
-            static NTSTATUS map_endpoint(const uint32_t procedure, connect_reader& reader, utils::aligned_binary_writer& writer)
+            // ept_map and ept_map_auth end with the lookup handle and max_towers; the tower and map_auth's SID before them
+            // vary in size. The reply's tower array must be sized by max_towers exactly, or rpcrt4 fails the call with
+            // RPC_S_INVALID_BOUND.
+            static NTSTATUS map_endpoint(const uint32_t procedure, const std::span<const uint8_t> request,
+                                         utils::aligned_binary_writer& writer)
             {
                 if (std::ranges::find(endpoint_mapper_map_procedures, procedure) == endpoint_mapper_map_procedures.end())
                 {
                     return STATUS_NOT_SUPPORTED;
                 }
 
-                (void)reader.pointer();
-                (void)reader.pointer();
-                (void)reader.read<std::array<uint8_t, 20>>();
-                const auto maximum_towers = reader.read<uint32_t>();
+                constexpr size_t smallest_map_request = 16 + 8 + 20 + sizeof(uint32_t);
+                uint32_t maximum_towers{};
+                if (request.size() < smallest_map_request)
+                {
+                    throw std::out_of_range("Truncated endpoint mapper request");
+                }
+                std::memcpy(&maximum_towers, request.data() + request.size() - sizeof(maximum_towers), sizeof(maximum_towers));
 
                 writer.write(std::array<uint8_t, 20>{});
                 writer.write<uint32_t>(0);
