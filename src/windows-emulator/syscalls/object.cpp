@@ -1157,7 +1157,7 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle, const SECURITY_INFORMATION security_information,
+        NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle h, SECURITY_INFORMATION security_information,
                                               const emulator_pointer security_descriptor, const ULONG length,
                                               const emulator_object<ULONG> length_needed)
         {
@@ -1166,6 +1166,16 @@ namespace sogen
             if (security_information & (SACL_SECURITY_INFORMATION | BACKUP_SECURITY_INFORMATION))
             {
                 return STATUS_ACCESS_DENIED;
+            }
+
+            // Files and directories on Windows carry no mandatory label unless one was set (a low-integrity process
+            // writing to LocalLow, for example) and then count as medium integrity. sacl_data below is a Low label
+            // (S-1-16-4096). urlmon's MapUrlToZone reads a file's label and puts a low-integrity file in the Internet
+            // zone, so every local file was zone 3 and .NET 4 refused Assembly.LoadFrom (NotSupportedException,
+            // 0x80131515, loadFromRemoteSources). Report no label for files; other objects keep theirs.
+            if (c.proc.files.get(h) != nullptr)
+            {
+                security_information &= ~static_cast<SECURITY_INFORMATION>(LABEL_SECURITY_INFORMATION);
             }
 
             const auto& owner_sid = c.proc.sid;
