@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace sogen::test
@@ -198,6 +199,12 @@ namespace sogen::test
                 return map_module_from_data<std::uint64_t>(this->memory_, this->file_, "test.dll", windows_path{"C:\\test.dll"});
             }
 
+            mapped_module map_file(std::vector<std::byte> file)
+            {
+                this->file_ = std::move(file);
+                return map_module_from_data<std::uint64_t>(this->memory_, this->file_, "test.dll", windows_path{"C:\\test.dll"});
+            }
+
             void map_neighbour(const uint64_t rva)
             {
                 const auto address = k_image_base + rva;
@@ -235,6 +242,54 @@ namespace sogen::test
         std::vector<std::byte> repeated(const std::byte value, const size_t count)
         {
             return std::vector<std::byte>(count, value);
+        }
+
+        // An image with one zero-filled read-only section at k_page (file offset 0x200) and the import directory at
+        // the section's start; a test pokes the import tables into the section's raw data at their RVAs.
+        constexpr uint32_t k_import_section_raw = 0x200;
+
+        std::vector<std::byte> image_with_imports()
+        {
+            const image_layout layout{
+                .section_alignment = k_page,
+                .file_alignment = 0x200,
+                .size_of_image = 2 * k_page,
+                .sections = {{.rva = k_page,
+                              .virtual_size = 0x200,
+                              .raw_offset = k_import_section_raw,
+                              .raw_size = 0x200,
+                              .characteristics = k_rdata,
+                              .fill = std::byte{}}},
+            };
+            auto image = build_image(layout);
+
+            using nt_headers_t = PENTHeaders_t<std::uint64_t>;
+            nt_headers_t nt_headers{};
+            std::memcpy(&nt_headers, image.data() + k_nt_offset, sizeof(nt_headers));
+            nt_headers.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = k_page;
+            nt_headers.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+            poke(image, k_nt_offset, nt_headers);
+            return image;
+        }
+
+        template <typename T>
+        void poke_rva(std::vector<std::byte>& image, const uint32_t rva, const T& value)
+        {
+            poke(image, k_import_section_raw + (rva - k_page), value);
+        }
+
+        void poke_string(std::vector<std::byte>& image, const uint32_t rva, const std::string_view text)
+        {
+            std::memcpy(image.data() + k_import_section_raw + (rva - k_page), text.data(), text.size());
+        }
+
+        IMAGE_IMPORT_DESCRIPTOR import_descriptor(const uint32_t original_first_thunk, const uint32_t name, const uint32_t first_thunk)
+        {
+            IMAGE_IMPORT_DESCRIPTOR descriptor{};
+            descriptor.OriginalFirstThunk = original_first_thunk;
+            descriptor.Name = name;
+            descriptor.FirstThunk = first_thunk;
+            return descriptor;
         }
 
         image_layout zero_virtual_size_layout(const uint32_t alignment)
@@ -780,5 +835,50 @@ namespace sogen::test
 
         EXPECT_THROW(this->map(layout), std::runtime_error);
         EXPECT_EQ(this->read(k_page, k_page), repeated(k_neighbour_byte, k_page));
+    }
+
+    // Windows maps an image whose import table points off the image; its loader faults on the table in the guest, so
+    // the map itself must not fail.
+    TEST_F(ModuleMappingTest, ImportModuleNamePastTheImageEndKeepsTheImportsBeforeIt)
+    {
+        constexpr uint32_t name_rva = k_page + 0x60;
+        constexpr uint32_t lookup_rva = k_page + 0x80;
+        constexpr uint32_t iat_rva = k_page + 0xA0;
+        constexpr uint32_t by_name_rva = k_page + 0x100;
+
+        auto image = image_with_imports();
+        poke_rva(image, k_page, import_descriptor(lookup_rva, name_rva, iat_rva));
+        poke_rva(image, k_page + sizeof(IMAGE_IMPORT_DESCRIPTOR), import_descriptor(0, 0xFFFFFFF0, iat_rva + 0x20));
+        poke_string(image, name_rva, "a.dll");
+        poke_rva(image, lookup_rva, uint64_t{by_name_rva});
+        poke_rva(image, iat_rva, uint64_t{by_name_rva});
+        poke_string(image, by_name_rva + 2, "f");
+
+        const auto binary = this->map_file(std::move(image));
+        ASSERT_EQ(binary.image_base, k_image_base);
+        ASSERT_EQ(binary.imported_modules, (imported_module_list{"a.dll"}));
+        ASSERT_EQ(binary.imports.size(), 1u);
+        const auto& sym = binary.imports.at(k_image_base + iat_rva);
+        EXPECT_EQ(sym.name, "f");
+        EXPECT_EQ(sym.module_index, 0u);
+        EXPECT_TRUE(this->region(k_page).is_committed);
+    }
+
+    TEST_F(ModuleMappingTest, ImportNamePastTheImageEndLeavesNoUnnamedImport)
+    {
+        constexpr uint32_t name_rva = k_page + 0x60;
+        constexpr uint32_t lookup_rva = k_page + 0x80;
+        constexpr uint32_t iat_rva = k_page + 0xA0;
+
+        auto image = image_with_imports();
+        poke_rva(image, k_page, import_descriptor(lookup_rva, name_rva, iat_rva));
+        poke_string(image, name_rva, "a.dll");
+        poke_rva(image, lookup_rva, uint64_t{0x7FFF0000});
+        poke_rva(image, iat_rva, uint64_t{0x7FFF0000});
+
+        const auto binary = this->map_file(std::move(image));
+        ASSERT_EQ(binary.image_base, k_image_base);
+        EXPECT_EQ(binary.imported_modules, (imported_module_list{"a.dll"}));
+        EXPECT_TRUE(binary.imports.empty());
     }
 }

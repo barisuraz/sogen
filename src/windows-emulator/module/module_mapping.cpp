@@ -254,21 +254,45 @@ namespace sogen
                     const auto thunk_rva = descriptor.FirstThunk + sizeof(thunk_type) * j;
                     const auto thunk_address = thunk_rva + binary.image_base;
 
-                    auto& sym = binary.imports[thunk_address];
-                    sym.module_index = module_index;
-
+                    std::string name{};
                     if (thunk_traits::snap_by_ordinal(original_thunk.u1.Ordinal))
                     {
-                        sym.name = "#" + std::to_string(thunk_traits::ordinal_mask(original_thunk.u1.Ordinal));
+                        name = "#" + std::to_string(thunk_traits::ordinal_mask(original_thunk.u1.Ordinal));
                     }
                     else
                     {
                         // BUG: ntdll ldr discards highpart. this handles intentionally malformed PEs.
                         const auto rva_of_data = static_cast<uint32_t>(original_thunk.u1.AddressOfData);
                         const auto by_name_address = binary.image_base + rva_of_data + offsetof(IMAGE_IMPORT_BY_NAME, Name);
-                        sym.name = read_mapped_string(memory, by_name_address);
+                        name = read_mapped_string(memory, by_name_address);
                     }
+
+                    // Inserted after the name is read: a walk that stops on an unreadable name leaves no unnamed entry.
+                    auto& sym = binary.imports[thunk_address];
+                    sym.module_index = module_index;
+                    sym.name = std::move(name);
                 }
+            }
+        }
+
+        // Windows maps an image without reading its import table: the guest's loader walks it when the process
+        // starts or the DLL loads, and a broken table fails there, in the guest (an access violation in the loader,
+        // a DLL that is not found). The table read here only names the imports for analysis, so a descriptor, thunk
+        // or name off the mapped image ends the walk and keeps what was read before it instead of failing the map.
+        template <typename T>
+        void collect_imports_or_keep_partial(mapped_module& binary, const memory_manager& memory,
+                                             const PEOptionalHeader_t<T>& optional_header)
+        {
+            try
+            {
+                collect_imports(binary, memory, optional_header);
+            }
+            catch (const std::bad_alloc&)
+            {
+                throw;
+            }
+            catch (const std::exception&)
+            {
             }
         }
 
@@ -670,7 +694,7 @@ namespace sogen
 
                 apply_relocations(binary, memory, optional_header, relocation_base);
                 collect_exports_or_ignore(binary, memory, optional_header);
-                collect_imports(binary, memory, optional_header);
+                collect_imports_or_keep_partial(binary, memory, optional_header);
 
                 // TODO: Make sure to match kernel allocation patterns to attain correct initial permissions!
                 constexpr nt_memory_permission one_region_permissions{memory_permission::all, memory_permission_ext::write_copy};
