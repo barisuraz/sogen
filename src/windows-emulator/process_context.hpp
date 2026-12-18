@@ -747,6 +747,12 @@ namespace sogen
         std::vector<remote_section_mapping> remote_section_mappings{};
 
         handle_store<handle_types::process, emulator_process> processes{};
+        // Explorer as a real child process, started the first time the guest opens explorer's pid to write into it or
+        // start a thread there (NtOpenProcess); this context keeps one reference so later opens return the same process.
+        // shell_process_managed is its process manager id, so a handle slot the guest freed and reused is not taken for
+        // it. Both 0 until then.
+        handle shell_process{};
+        uint64_t shell_process_managed{};
         handle_store<handle_types::managed_thread, managed_process_thread> managed_threads{};
         handle_store<handle_types::debug_object, debug_object> debug_objects{};
         std::map<uint32_t, handle> thread_handles_by_id{};

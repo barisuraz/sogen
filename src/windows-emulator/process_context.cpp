@@ -710,8 +710,12 @@ namespace sogen
                 window.rcClient = window.rcWindow;
                 window.windowBand = 1; // ZBID_DESKTOP
                 window.dpiContext = USER_DEFAULT_WINDOW_DPI_CONTEXT;
-                window.processId = this->process_id;
+                // explorer's windows (decoy_processes.hpp). user32's GetWindowThreadProcessId answers 0 for a window
+                // whose handle entry has no owner; for one another thread owns it reads these two fields.
+                window.threadId = decoy_explorer_shell_thread_id;
+                window.processId = decoy_explorer_pid;
             });
+            this->user_handles.set_owner(static_cast<uint32_t>(handle.value.id), decoy_explorer_shell_thread_id);
             return handle;
         };
 
@@ -960,6 +964,8 @@ namespace sogen
         buffer.write(this->privileges_enabled);
         buffer.write(this->privileges_disabled);
         buffer.write(this->decoy_boot_time);
+        buffer.write(this->shell_process.bits);
+        buffer.write(this->shell_process_managed);
     }
 
     void process_context::deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread)
@@ -1111,6 +1117,8 @@ namespace sogen
         buffer.read(this->privileges_enabled);
         buffer.read(this->privileges_disabled);
         buffer.read(this->decoy_boot_time);
+        buffer.read(this->shell_process.bits);
+        buffer.read(this->shell_process_managed);
         this->remote_section_mappings.clear();
     }
 
@@ -1508,7 +1516,7 @@ namespace sogen
         // the guest's parent and the guest's own.
         uint32_t thread_id = this->initial_thread_id + this->spawned_thread_count++ * 4;
         while (find_decoy_process(thread_id) || thread_id == this->process_id || thread_id == STEAM_FAKE_PROCESS_ID ||
-               thread_id == this->parent_process_id)
+               thread_id == this->parent_process_id || thread_id == decoy_explorer_shell_thread_id)
         {
             thread_id = this->initial_thread_id + this->spawned_thread_count++ * 4;
         }

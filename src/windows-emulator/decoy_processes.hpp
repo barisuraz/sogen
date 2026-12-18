@@ -15,7 +15,9 @@ namespace sogen
     // The other processes of a Windows 11 desktop session, as SystemProcessInformation lists them. A guest that looks
     // up a host or shell process by name (explorer, svchost, ...) or its own parent found only itself. They exist for
     // listing and identity queries only: NtOpenProcess grants query rights (basic information, image name, session),
-    // anything that would touch their memory or threads is STATUS_ACCESS_DENIED.
+    // anything that would touch their memory or threads is STATUS_ACCESS_DENIED. Explorer is the exception: opened
+    // to write into it or start a thread there (an injector into the shell), it becomes a real child process of the
+    // guest (process_context::shell_process, NtOpenProcess).
     struct decoy_process
     {
         uint32_t pid;
@@ -28,6 +30,10 @@ namespace sogen
 
     // pids below the guest's own (4096), not the Steam stand-in (0x8B0), even like Windows pids.
     constexpr uint32_t decoy_explorer_pid = 3556;
+    // The explorer thread that owns the shell's windows (Progman, Shell_TrayWnd): GetWindowThreadProcessId on them
+    // answers explorer's pid and this thread, never the guest's own thread or 0. Not a guest thread id (thread ids are
+    // allocated around it).
+    constexpr uint32_t decoy_explorer_shell_thread_id = 3560;
 
     constexpr std::array<decoy_process, 22> decoy_processes{{
         {0, 0, false, 4, u"", u""},

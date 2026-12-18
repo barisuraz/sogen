@@ -395,6 +395,78 @@ namespace sogen
 
                 return reserve_thread_stack(c, process_handle, information + offsetof(PROCESS_STACK_ALLOCATION_INFORMATION_EX, AllocInfo));
             }
+
+            // Explorer opened to write into it or start a thread there: an injector (VirtualAllocEx, WriteProcessMemory,
+            // CreateRemoteThread into the shell) needs a process whose memory and threads exist. The first such open
+            // starts C:\Windows\explorer.exe as a suspended child of the guest through the process manager; it stays
+            // the shell process for this guest and every later open returns it. The guest's writes and remote threads then
+            // land in that child, as they do for a child the guest started itself. STATUS_NOT_SUPPORTED when there is no
+            // process manager, no 64-bit explorer.exe in the file system or the guest is not x64: the caller then denies
+            // the open, as for the other desktop processes.
+            NTSTATUS open_shell_process(const syscall_context& c, const emulator_object<handle> process_handle)
+            {
+                const auto* existing = c.proc.processes.get(c.proc.shell_process);
+                if (!existing || existing->process.value != c.proc.shell_process_managed)
+                {
+                    auto* manager = c.win_emu.processes();
+                    if (!manager || c.proc.native_architecture != windows_guest_architecture::x86_64)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
+
+                    const windows_path image_path{u"C:\\Windows\\explorer.exe"};
+                    const auto header = read_image_start_info(c.win_emu.file_sys, image_path);
+                    if (!header || header->pe32)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
+
+                    process_create_request request{};
+                    request.application = u16_to_u8(image_path.u16string());
+                    request.argument0 = request.application;
+                    request.command_line = request.application;
+                    request.working_directory = u16_to_u8(windows_path(u"C:\\Windows").u16string());
+                    if (const auto parameters = c.proc.process_params64.try_read())
+                    {
+                        request.environment = read_environment(c, *parameters);
+                    }
+                    const auto decoy = find_decoy_process(decoy_explorer_pid);
+                    request.parent_process_id = decoy ? decoy_processes[*decoy].parent_pid : 0;
+                    utils::buffer_serializer registry_state{};
+                    c.win_emu.registry.serialize_runtime_state(registry_state);
+                    const auto& bytes = registry_state.get_buffer();
+                    request.registry_state.assign(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                                  reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size());
+                    request.thread_flags = THREAD_CREATE_FLAGS_CREATE_SUSPENDED;
+                    request.image_base = header->image_base;
+                    request.image_size = header->image_size;
+                    request.image_entry_rva = header->entry_rva;
+                    request.thread_start = c.proc.rtl_user_thread_start;
+
+                    const auto result = manager->create_process(std::move(request));
+                    if (!result)
+                    {
+                        return map_process_error(result.error);
+                    }
+
+                    emulator_process shell{};
+                    shell.process = result.process;
+                    shell.id = result.process_id;
+                    shell.native_environment = result.native_environment;
+                    shell.image_name = image_path.leaf();
+                    // this context's reference: the process outlives the guest's handles to it
+                    c.proc.shell_process = c.proc.processes.store(std::move(shell));
+                    c.proc.shell_process_managed = result.process.value;
+                }
+
+                if (!c.proc.processes.duplicate(c.proc.shell_process))
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+                process_handle.write(c.proc.shell_process);
+                c.win_emu.callbacks.on_suspicious_activity("Opening explorer for writing");
+                return STATUS_SUCCESS;
+            }
         }
 
         NTSTATUS handle_NtCreateUserProcess(const syscall_context& c, const emulator_object<handle> process_handle,
@@ -1668,6 +1740,16 @@ namespace sogen
                 constexpr ACCESS_MASK maximum_allowed = 0x02000000;
                 if ((desired_access & ~(query_rights | maximum_allowed)) != 0)
                 {
+                    // PROCESS_CREATE_THREAD, PROCESS_VM_OPERATION, PROCESS_VM_WRITE: what an injector asks for
+                    constexpr ACCESS_MASK injection_rights = 0x0002 | 0x0008 | 0x0020;
+                    if (decoy_processes[*decoy].pid == decoy_explorer_pid && (desired_access & injection_rights) != 0)
+                    {
+                        const auto status = open_shell_process(c, process_handle);
+                        if (status != STATUS_NOT_SUPPORTED)
+                        {
+                            return status;
+                        }
+                    }
                     return STATUS_ACCESS_DENIED;
                 }
                 process_handle.write(make_decoy_process_handle(*decoy));

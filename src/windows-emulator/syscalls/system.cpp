@@ -589,6 +589,11 @@ namespace sogen
             }
             for (const auto& child : c.proc.processes | std::views::values)
             {
+                // the shell process (NtOpenProcess on explorer) is explorer, already listed as 3556 (decoy_processes.hpp)
+                if (c.proc.shell_process_managed != 0 && child.process.value == c.proc.shell_process_managed)
+                {
+                    continue;
+                }
                 if (!child.process || std::ranges::any_of(children, [&](const running_child& r) { return r.pid == child.id; }))
                 {
                     continue;
